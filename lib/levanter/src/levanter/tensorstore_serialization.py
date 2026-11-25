@@ -266,7 +266,8 @@ class TensorStoreWriteConfig:
     bandwidth instead of the checkpoint store's. The share drains to the checkpoint in the
     background through ``max_staged_host_bytes`` of host memory, and the checkpoint is complete only
     after every process has drained. The directory needs free space for this process's share. A
-    process that dies mid-save leaves that save's files behind.
+    process that dies mid-save leaves that save's files behind. A share that fits within
+    ``max_staged_host_bytes`` skips the disk, since staging it already frees the device.
     """
 
     def __post_init__(self) -> None:
@@ -1486,39 +1487,66 @@ def _write_in_manifest_waves(
     return gate, [] if waves is None else waves.commits
 
 
-def _write_spill_file(path: str, data: np.ndarray) -> None:
-    np.ascontiguousarray(data).tofile(path)
+class _SpilledFile:
+    """One write's snapshot on local disk. The drain reads it once the spill has written it."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.shape: tuple[int, ...] = ()
+        self.dtype: np.dtype | None = None
+        self.failure: BaseException | None = None
+        self._written = threading.Event()
+
+    def write(self, data: np.ndarray) -> None:
+        data = np.ascontiguousarray(data)
+        data.tofile(self.path)
+        self.shape, self.dtype = data.shape, data.dtype
+        self._written.set()
+
+    def fail(self, error: BaseException) -> None:
+        if not self._written.is_set():
+            self.failure = error
+            self._written.set()
+
+    def read(self) -> np.ndarray:
+        self._written.wait()
+        if self.failure is not None:
+            raise self.failure
+        return np.fromfile(self.path, dtype=self.dtype).reshape(self.shape)
 
 
-def _spilled_stage(path: str, shape: tuple[int, ...], dtype: np.dtype) -> Callable:
+def _read_spilled_file(spilled: _SpilledFile) -> Callable:
     async def stage():
-        data = await asyncio.to_thread(np.fromfile, path, dtype=dtype)
-        return data.reshape(shape)
+        return await asyncio.to_thread(spilled.read)
 
     return stage
 
 
 def _spill_to_local_disk(
-    jobs: Sequence[_CheckpointWrite], spill_dir: str, max_staged_host_bytes: int
-) -> tuple[list[_CheckpointWrite], int]:
-    """Stage every write into ``spill_dir`` and return writes that read it back.
+    jobs: Sequence[_CheckpointWrite], spilled: Sequence[_SpilledFile], max_staged_host_bytes: int
+):
+    """Stage every write into its file, freeing host memory as each file is written.
 
     Returns:
-        The writes, and the peak host bytes staged while spilling.
+        The peak host bytes staged while spilling.
     """
     gate = HostByteBudget(max_staged_host_bytes)
 
-    async def spill(index: int, job: _CheckpointWrite) -> _CheckpointWrite:
+    async def spill(job: _CheckpointWrite, file: _SpilledFile) -> None:
         async with gate.reserve(job.num_bytes):
             data = await job.stage()
-            path = os.path.join(spill_dir, f"{index}.bin")
-            await asyncio.to_thread(_write_spill_file, path, data)
-        return replace(job, stage=_spilled_stage(path, data.shape, data.dtype))
+            await asyncio.to_thread(file.write, data)
 
-    async def spill_all() -> list[_CheckpointWrite]:
-        return list(await asyncio.gather(*(spill(index, job) for index, job in enumerate(jobs))))
+    async def spill_all() -> None:
+        await asyncio.gather(*(spill(job, file) for job, file in zip(jobs, spilled)))
 
-    return asyncio.run(spill_all()), gate.peak_bytes
+    try:
+        asyncio.run(spill_all())
+    except BaseException as error:
+        for file in spilled:
+            file.fail(error)
+        raise
+    return gate.peak_bytes
 
 
 def _drain_in_background(write: Callable[[], list[ts.Future]], spill_dir: str) -> ts.Future:
@@ -1592,7 +1620,8 @@ def _serialize_arrays(
         context = _tensorstore_write_context(config, file_io_locking)
         jobs = _checkpoint_writes(arrays, tspecs, plans)
         # Each process chooses from its own share.
-        use_waves = file_io_locking == "lockfile" and sum(job.num_bytes for job in jobs) > config.max_staged_host_bytes
+        share_exceeds_budget = sum(job.num_bytes for job in jobs) > config.max_staged_host_bytes
+        use_waves = file_io_locking == "lockfile" and share_exceeds_budget
         # Concurrent transactions that both create an array's metadata fail with ALREADY_EXISTS,
         # and per-chunk commits replace the manifest while another process may be opening it.
         published_metadata = file_io_locking == "lockfile" and jax.process_count() > 1 and bool(tspecs)
@@ -1617,17 +1646,23 @@ def _serialize_arrays(
             _log_staged_writes(gate, config, len(jobs), len(commits))
             return gate, commits
 
-        if config.local_spill_path is None:
+        # A share that fits the budget is already off the device once staged, so the disk adds a copy.
+        if config.local_spill_path is None or not share_exceeds_budget:
             gate, commit_futures = write(jobs)
             staged_host_bytes = gate.peak_bytes
         else:
             os.makedirs(config.local_spill_path, exist_ok=True)
             spill_dir = tempfile.mkdtemp(prefix="levanter-checkpoint-", dir=config.local_spill_path)
+            spilled = [_SpilledFile(os.path.join(spill_dir, f"{index}.bin")) for index in range(len(jobs))]
+            drain_jobs = [replace(job, stage=_read_spilled_file(file)) for job, file in zip(jobs, spilled)]
+            # The drain commits each file as soon as it is written, so it overlaps the spill.
+            drained = _drain_in_background(lambda: write(drain_jobs)[1], spill_dir)
             spill_start = time.perf_counter()
             try:
-                spilled, staged_host_bytes = _spill_to_local_disk(jobs, spill_dir, config.max_staged_host_bytes)
+                staged_host_bytes = _spill_to_local_disk(jobs, spilled, config.max_staged_host_bytes)
             except BaseException:
-                shutil.rmtree(spill_dir)
+                # Every unwritten file now fails, so the drain ends promptly and removes the directory.
+                _future_error(drained)
                 raise
             logger.info(
                 "Checkpoint spilled %s to %s in %.1fs",
@@ -1635,7 +1670,7 @@ def _serialize_arrays(
                 spill_dir,
                 time.perf_counter() - spill_start,
             )
-            commit_futures = [_drain_in_background(lambda: write(spilled)[1], spill_dir)]
+            commit_futures = [drained]
         if writer_lease is not None:
             _release_lease_when_commits_finish(writer_lease, commit_futures)
             handed_off = True

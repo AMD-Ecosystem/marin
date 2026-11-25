@@ -188,6 +188,16 @@ publishes a writer lease for its lifetime. Lock files left in the directory are 
 after that lease is gone or stale. Set `checkpointer.write.file_io_locking` to `os`,
 `lockfile`, or `none` to override that default.
 
+Set `checkpointer.write.local_spill_path` to a node-local directory, such as an NVMe scratch
+disk, to shorten the stall of a save larger than `max_staged_host_bytes`. Each process then
+writes its share to that directory, the save returns, and a background drain commits the share
+to the checkpoint. The checkpoint is complete, and its `metadata.json` written, only after every
+process has drained, and the spilled files are deleted as each drain finishes. A share that fits
+in `max_staged_host_bytes` skips the disk.
+
+Resuming resolves the latest checkpoint on process 0 and broadcasts it, so nodes whose cached
+directory listings differ still restore the same step.
+
 | Parameter                                  | Description                                                                            | Default |
 |--------------------------------------------|----------------------------------------------------------------------------------------|---------|
 | `checkpointer.write.max_write_replicas`    | Cap on how many replicas of an array write part of it. `1` disables replica splitting. | 1024    |
@@ -197,6 +207,7 @@ after that lease is gone or stale. Set `checkpointer.write.file_io_locking` to `
 | `checkpointer.write.cache_pool_bytes`      | Soft limit for each TensorStore write cache.                                            | 1 GiB   |
 | `checkpointer.write.data_copy_concurrency` | Maximum CPU concurrency TensorStore uses to copy and encode checkpoint data.           | 16      |
 | `checkpointer.write.file_io_locking`       | File-driver lock while a key commits: `os`, `lockfile`, or `none`. Unset uses the default above. | lock file when several processes save to a local or NFS path |
+| `checkpointer.write.local_spill_path`      | Node-local directory a save first writes this process's share to, then drains to the checkpoint in the background. | unset |
 
 #### Checkpoint Telemetry
 
