@@ -601,7 +601,8 @@ def test_a_save_through_local_disk_restores_and_frees_the_disk(tmp_path, budget)
         assert hax.all(restored["bf16"] == state["bf16"])
         assert hax.all(restored["f32"] == state["f32"])
     np.testing.assert_array_equal(np.asarray(restored["host"]), state["host"])
-    assert list(local.iterdir()) == []
+    # A share that fits the budget never touches the local disk, so the directory may not exist.
+    assert not local.exists() or list(local.iterdir()) == []
 
 
 def test_a_save_larger_than_the_staging_budget_rolls_through_it():
