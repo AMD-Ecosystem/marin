@@ -12,13 +12,15 @@ import logging
 import math
 import os
 import pathlib
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import lru_cache, partial
 from typing import Any, Callable, Literal, Optional, Sequence
@@ -256,7 +258,20 @@ class TensorStoreWriteConfig:
     save first removes lock files abandoned there by an earlier, interrupted save.
     """
 
+    local_spill_path: str | None = None
+    """Node-local directory, such as an NVMe scratch disk, that a save first writes this process's share to.
+
+    The save then returns once the share is on local disk, rather than once all but
+    ``max_staged_host_bytes`` of it is in the checkpoint, so training stalls for the local disk's
+    bandwidth instead of the checkpoint store's. The share drains to the checkpoint in the
+    background through ``max_staged_host_bytes`` of host memory, and the checkpoint is complete only
+    after every process has drained. The directory needs free space for this process's share. A
+    process that dies mid-save leaves that save's files behind.
+    """
+
     def __post_init__(self) -> None:
+        if self.local_spill_path is not None and "://" in self.local_spill_path:
+            raise ValueError(f"local_spill_path must be a local directory, got {self.local_spill_path}")
         if self.max_write_replicas < 1:
             raise ValueError(f"max_write_replicas must be at least 1, got {self.max_write_replicas}")
         for name in ("min_replica_slice_bytes", "max_chunk_bytes", "max_staged_host_bytes", "data_copy_concurrency"):
@@ -1423,6 +1438,8 @@ def _write_in_manifest_waves(
     checkpoint_dir: str,
     context: ts.Context,
     commit_order: _CommitOrder | None,
+    *,
+    published_metadata: bool,
 ) -> tuple[HostByteBudget, list[ts.Future]]:
     """Commit the chunks staged together as one atomic manifest commit per wave."""
     # Assigned before the first acquire. A waiter calls it once the gate exists.
@@ -1453,13 +1470,6 @@ def _write_in_manifest_waves(
 
     async def write_all():
         nonlocal waves
-        # Concurrent transactions that both create an array's metadata fail with ALREADY_EXISTS.
-        # One process publishes it, and the data waves below only write disjoint chunks.
-        share_metadata = jax.process_count() > 1 and bool(tspecs)
-        if share_metadata:
-            if jax.process_index() == 0:
-                _commit_array_metadata(await open_base(), context, tspecs, commit_order)
-            jax_utils.barrier_sync()
         if not jobs:
             return
         waves = _ManifestWaves(
@@ -1467,13 +1477,88 @@ def _write_in_manifest_waves(
             context,
             gate,
             len(jobs),
-            create_metadata=not share_metadata,
+            create_metadata=not published_metadata,
             commit_order=commit_order,
         )
         await asyncio.gather(*(stage_write(job, waves) for job in jobs))
 
     asyncio.run(write_all())
     return gate, [] if waves is None else waves.commits
+
+
+def _write_spill_file(path: str, data: np.ndarray) -> None:
+    np.ascontiguousarray(data).tofile(path)
+
+
+def _spilled_stage(path: str, shape: tuple[int, ...], dtype: np.dtype) -> Callable:
+    async def stage():
+        data = await asyncio.to_thread(np.fromfile, path, dtype=dtype)
+        return data.reshape(shape)
+
+    return stage
+
+
+def _spill_to_local_disk(
+    jobs: Sequence[_CheckpointWrite], spill_dir: str, max_staged_host_bytes: int
+) -> tuple[list[_CheckpointWrite], int]:
+    """Stage every write into ``spill_dir`` and return writes that read it back.
+
+    Returns:
+        The writes, and the peak host bytes staged while spilling.
+    """
+    gate = HostByteBudget(max_staged_host_bytes)
+
+    async def spill(index: int, job: _CheckpointWrite) -> _CheckpointWrite:
+        async with gate.reserve(job.num_bytes):
+            data = await job.stage()
+            path = os.path.join(spill_dir, f"{index}.bin")
+            await asyncio.to_thread(_write_spill_file, path, data)
+        return replace(job, stage=_spilled_stage(path, data.shape, data.dtype))
+
+    async def spill_all() -> list[_CheckpointWrite]:
+        return list(await asyncio.gather(*(spill(index, job) for index, job in enumerate(jobs))))
+
+    return asyncio.run(spill_all()), gate.peak_bytes
+
+
+def _drain_in_background(write: Callable[[], list[ts.Future]], spill_dir: str) -> ts.Future:
+    """Run ``write`` on a thread and return a future for all of its commits.
+
+    The spilled files are removed before the future settles, so the next save, which waits on it,
+    starts with the local disk free.
+    """
+    promise, drained = ts.Promise.new()
+
+    def run() -> None:
+        error: BaseException | None = None
+        try:
+            for commit in write():
+                error = error or _future_error(commit)
+        except BaseException as write_error:
+            error = write_error
+        try:
+            shutil.rmtree(spill_dir)
+        except OSError:
+            logger.exception("Could not remove checkpoint spill directory %s", spill_dir)
+        if error is None:
+            promise.set_result(None)
+        else:
+            promise.set_exception(error)
+
+    threading.Thread(target=run, name="levanter-checkpoint-drain", daemon=True).start()
+    return drained
+
+
+def _log_staged_writes(gate: HostByteBudget, config: TensorStoreWriteConfig, num_writes: int, num_commits: int):
+    logger.info(
+        "Checkpoint staged %.2f GiB peak against a %.2f GiB budget across %d writes "
+        "in %d manifest commits (about %.0f GiB of host memory while in flight)",
+        gate.peak_bytes / 1024**3,
+        config.max_staged_host_bytes / 1024**3,
+        num_writes,
+        num_commits,
+        _STAGED_BYTE_OVERHEAD * gate.peak_bytes / 1024**3,
+    )
 
 
 def _serialize_arrays(
@@ -1506,40 +1591,54 @@ def _serialize_arrays(
         # new OCDBT database (#6785). Give each save bounded caches and copy concurrency of its own.
         context = _tensorstore_write_context(config, file_io_locking)
         jobs = _checkpoint_writes(arrays, tspecs, plans)
-        # Each process chooses from its own share; both lock-file paths reach one metadata barrier.
+        # Each process chooses from its own share.
         use_waves = file_io_locking == "lockfile" and sum(job.num_bytes for job in jobs) > config.max_staged_host_bytes
-        if use_waves:
-            gate, commit_futures = _write_in_manifest_waves(
-                jobs, tspecs, config, checkpoint_dir, context, commit_order
-            )
+        # Concurrent transactions that both create an array's metadata fail with ALREADY_EXISTS,
+        # and per-chunk commits replace the manifest while another process may be opening it.
+        published_metadata = file_io_locking == "lockfile" and jax.process_count() > 1 and bool(tspecs)
+        if published_metadata:
+            _publish_array_metadata(checkpoint_dir, context, tspecs, commit_order)
+
+        def write(jobs: Sequence[_CheckpointWrite]) -> tuple[HostByteBudget, list[ts.Future]]:
+            if use_waves:
+                gate, commits = _write_in_manifest_waves(
+                    jobs, tspecs, config, checkpoint_dir, context, commit_order, published_metadata=published_metadata
+                )
+            else:
+                gate, commits = _write_each_chunk(
+                    jobs,
+                    tspecs,
+                    config,
+                    context,
+                    checkpoint_dir,
+                    commit_order,
+                    published_metadata=published_metadata,
+                )
+            _log_staged_writes(gate, config, len(jobs), len(commits))
+            return gate, commits
+
+        if config.local_spill_path is None:
+            gate, commit_futures = write(jobs)
+            staged_host_bytes = gate.peak_bytes
         else:
-            # A fitting multi-process save still commits each chunk on its own, and those commits
-            # replace the manifest while another process may be opening it.
-            published_metadata = file_io_locking == "lockfile" and jax.process_count() > 1 and bool(tspecs)
-            if published_metadata:
-                _publish_array_metadata(checkpoint_dir, context, tspecs, commit_order)
-            gate, commit_futures = _write_each_chunk(
-                jobs,
-                tspecs,
-                config,
-                context,
-                checkpoint_dir,
-                commit_order,
-                published_metadata=published_metadata,
+            os.makedirs(config.local_spill_path, exist_ok=True)
+            spill_dir = tempfile.mkdtemp(prefix="levanter-checkpoint-", dir=config.local_spill_path)
+            spill_start = time.perf_counter()
+            try:
+                spilled, staged_host_bytes = _spill_to_local_disk(jobs, spill_dir, config.max_staged_host_bytes)
+            except BaseException:
+                shutil.rmtree(spill_dir)
+                raise
+            logger.info(
+                "Checkpoint spilled %s to %s in %.1fs",
+                _format_gib(sum(job.num_bytes for job in jobs)),
+                spill_dir,
+                time.perf_counter() - spill_start,
             )
+            commit_futures = [_drain_in_background(lambda: write(spilled)[1], spill_dir)]
         if writer_lease is not None:
             _release_lease_when_commits_finish(writer_lease, commit_futures)
             handed_off = True
-        logger.info(
-            "Checkpoint staged %.2f GiB peak against a %.2f GiB budget across %d writes "
-            "in %d manifest commits (about %.0f GiB of host memory while in flight)",
-            gate.peak_bytes / 1024**3,
-            config.max_staged_host_bytes / 1024**3,
-            len(jobs),
-            len(commit_futures),
-            _STAGED_BYTE_OVERHEAD * gate.peak_bytes / 1024**3,
-        )
-        staged_host_bytes = gate.peak_bytes
 
         _trim_host_memory_after_commits(commit_futures)
 

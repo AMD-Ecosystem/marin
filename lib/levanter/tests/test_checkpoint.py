@@ -34,6 +34,7 @@ from jax import numpy as jnp
 from rigging import telemetry
 from rigging.filesystem.storage_path import StoragePath
 from rigging.testing import RecordingTelemetryTransport
+from levanter.testing import eight_device_checkpoints
 from levanter.testing.helpers import MLP, arrays_only, assert_trees_not_close, use_test_mesh
 
 from levanter.callbacks import StepInfo
@@ -91,6 +92,18 @@ def _write_checkpoint_metadata(path: pathlib.Path, *, step: int, timestamp: str,
     path.mkdir(parents=True)
     with (path / "metadata.json").open("w") as f:
         json.dump({"step": step, "timestamp": timestamp, "is_temporary": is_temporary}, f)
+
+
+def test_every_process_resumes_from_the_checkpoint_process_0_found(tmp_path):
+    """A node whose stale listing shows a different latest step still restores process 0's."""
+    seen_by_0 = tmp_path / "seen-by-0"
+    seen_by_1 = tmp_path / "seen-by-1"
+    _write_checkpoint_metadata(seen_by_0 / "step-10", step=10, timestamp="2021-01-01T00:00:00")
+    _write_checkpoint_metadata(seen_by_1 / "step-9", step=9, timestamp="2021-01-01T00:00:00")
+
+    resolved = eight_device_checkpoints.agreed_checkpoint_across_processes([str(seen_by_0), str(seen_by_1)])
+
+    assert resolved == [str(seen_by_0 / "step-10")] * 2
 
 
 class _DeleteDeniedMemoryFileSystem(MemoryFileSystem):
