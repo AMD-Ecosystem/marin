@@ -14,6 +14,7 @@ import multiprocessing
 import os
 import pathlib
 import threading
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
@@ -29,6 +30,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from levanter import tensorstore_serialization
+from levanter.checkpoint import agreed_latest_checkpoint_path
 from levanter.tensorstore_serialization import (
     ReplicaRestoreMode,
     TensorStoreReadConfig,
@@ -223,6 +225,56 @@ def bare_array_roundtrip_across_processes() -> list[np.ndarray]:
     """Save a PyTree that is a single array to a local directory from two processes, then restore it."""
     with TemporaryDirectory() as tmpdir:
         return _run_on_distributed_processes(_save_and_restore_a_bare_array, f"{tmpdir}/step-10")
+
+
+def _save_through_local_disk(process_id: int, coordinator: str, root: str) -> tuple[np.ndarray, list[str]]:
+    local = pathlib.Path(root, f"local-{process_id}")
+    checkpoint_path = f"{root}/step-10"
+    with _distributed_process(process_id, coordinator):
+        mesh = Mesh(np.array(jax.devices()), ("replica",))
+        split = NamedSharding(mesh, P("replica"))
+        values = np.arange(DISTRIBUTED_ARRAY_SIZE, dtype=np.float32)
+        source = {
+            name: jax.make_array_from_callback(values.shape, split, lambda index, o=offset: values[index] + o)
+            for offset, name in enumerate(_SHARED_ARRAY_NAMES)
+        }
+        with jax.set_mesh(mesh):
+            tree_serialize_leaves_tensorstore(
+                checkpoint_path,
+                source,
+                # Below one shard, so each process drains in several manifest waves.
+                write_config=TensorStoreWriteConfig(max_staged_host_bytes=8, local_spill_path=str(local)),
+            )
+            restored = tree_deserialize_leaves_tensorstore(
+                checkpoint_path,
+                {
+                    name: jax.ShapeDtypeStruct(values.shape, values.dtype, sharding=split)
+                    for name in _SHARED_ARRAY_NAMES
+                },
+            )
+            gathered = np.stack(
+                [
+                    np.asarray(multihost_utils.process_allgather(restored[name], tiled=True))
+                    for name in _SHARED_ARRAY_NAMES
+                ]
+            )
+        return gathered, [path.name for path in local.iterdir()]
+
+
+def save_through_local_disk_across_processes() -> list[tuple[np.ndarray, list[str]]]:
+    """Save halves from two processes, each through its own local spill directory, then restore."""
+    with TemporaryDirectory() as tmpdir:
+        return _run_on_distributed_processes(_save_through_local_disk, tmpdir)
+
+
+def _agreed_checkpoint(process_id: int, coordinator: str, roots: Sequence[str]) -> str:
+    with _distributed_process(process_id, coordinator):
+        return agreed_latest_checkpoint_path(roots[process_id])
+
+
+def agreed_checkpoint_across_processes(roots: Sequence[str]) -> list[str]:
+    """The checkpoint each process resolves when process ``i`` can list only ``roots[i]``."""
+    return _run_on_distributed_processes(_agreed_checkpoint, roots)
 
 
 def _commit_waits_for_held_lock(process_id: int, coordinator: str, checkpoint_path: str) -> bool | None:

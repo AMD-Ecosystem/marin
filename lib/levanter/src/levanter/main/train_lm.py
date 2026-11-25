@@ -27,7 +27,7 @@ from levanter.callbacks._iris_status import iris_status_reporter
 from levanter.callbacks.labeled_eval import LabeledLmEvalConfig, add_labeled_lm_eval_callbacks
 from levanter.adaptor import AdaptorConfig, AdaptorExportConfig, NoAdaptorConfig
 from levanter.callbacks.tensorstore_callbacks import install_tensorstore_metrics_hook_if_enabled
-from levanter.checkpoint import latest_checkpoint_path, load_checkpoint
+from levanter.checkpoint import agreed_latest_checkpoint_path, load_checkpoint
 from levanter.compat.hf_checkpoints import HFCompatConfig, build_generation_config
 from levanter.data.mixture import MixtureDataset
 from levanter.data.text.datasets import LmDataConfig
@@ -163,7 +163,7 @@ def _load_lm_model_from_configured_source(
         # Both load the checkpoint's `model` subtree into an abstract template. They differ
         # only in how main() uses the loaded weights.
         source = config.initialize_from_checkpoint_path or config.initialize_model_from_checkpoint_path
-        checkpoint_path = latest_checkpoint_path(source)
+        checkpoint_path = agreed_latest_checkpoint_path(source)
         model = eqx.filter_eval_shape(config.model.build, Vocab, key=model_key)
         model = load_checkpoint(model, checkpoint_path, subpath="model", axis_mapping=parameter_axis_mapping)
         model = hax.shard(model, parameter_axis_mapping)
@@ -335,7 +335,7 @@ def main(config: TrainLmConfig):
             )
 
         if not resuming and config.initialize_from_checkpoint_path is not None:
-            checkpoint_path = latest_checkpoint_path(config.initialize_from_checkpoint_path)
+            checkpoint_path = agreed_latest_checkpoint_path(config.initialize_from_checkpoint_path)
             state = load_checkpoint(state, checkpoint_path)
             # reset to step 0, we're just initializing weights here
             state = dataclasses.replace(state, step=jnp.array(0))

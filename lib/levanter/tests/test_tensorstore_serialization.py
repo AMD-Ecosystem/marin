@@ -574,6 +574,36 @@ def test_a_spilling_lock_file_save_of_a_bare_array_restores(tmp_path):
     np.testing.assert_array_equal(np.asarray(restored), values)
 
 
+@pytest.mark.parametrize("budget", [8, 1024**3], ids=["spills-the-budget", "fits-the-budget"])
+def test_a_save_through_local_disk_restores_and_frees_the_disk(tmp_path, budget):
+    """The checkpoint drained from the local disk is complete, and the spilled files are gone."""
+    local = tmp_path / "local"
+    checkpoint = tmp_path / "checkpoint"
+    with use_test_mesh():
+        A = hax.Axis("A", 4096)
+        state = {
+            "bf16": hax.arange(A).astype(jnp.bfloat16),
+            "f32": hax.full(A, 3.0),
+            "host": np.arange(7, dtype=np.int32),
+        }
+        tree_serialize_leaves_tensorstore(
+            str(checkpoint),
+            state,
+            write_config=TensorStoreWriteConfig(
+                max_staged_host_bytes=budget, file_io_locking="lockfile", local_spill_path=str(local)
+            ),
+        )
+        restored = tree_deserialize_leaves_tensorstore(
+            str(checkpoint),
+            {"bf16": hax.zeros(A, dtype=jnp.bfloat16), "f32": hax.zeros(A), "host": np.zeros(7, dtype=np.int32)},
+        )
+
+        assert hax.all(restored["bf16"] == state["bf16"])
+        assert hax.all(restored["f32"] == state["f32"])
+    np.testing.assert_array_equal(np.asarray(restored["host"]), state["host"])
+    assert list(local.iterdir()) == []
+
+
 def test_a_save_larger_than_the_staging_budget_rolls_through_it():
     """Peak host memory follows the budget. The checkpoint that comes back is still complete."""
     with use_test_mesh():
@@ -680,6 +710,14 @@ def test_a_multi_process_save_of_a_bare_array_restores():
     values = np.arange(eight_device_checkpoints.DISTRIBUTED_ARRAY_SIZE, dtype=np.float32)
     for restored in eight_device_checkpoints.bare_array_roundtrip_across_processes():
         np.testing.assert_array_equal(restored, values)
+
+
+def test_a_multi_process_save_through_local_disk_restores_and_frees_the_disk():
+    """Each process drains its own spill directory into one checkpoint, then empties it."""
+    values = np.arange(eight_device_checkpoints.DISTRIBUTED_ARRAY_SIZE, dtype=np.float32)
+    for restored, spilled in eight_device_checkpoints.save_through_local_disk_across_processes():
+        np.testing.assert_array_equal(restored, np.stack([values, values + 1, values + 2]))
+        assert spilled == []
 
 
 def test_a_single_process_save_keeps_default_locking(tmp_path):

@@ -46,6 +46,7 @@ from levanter.tensorstore_serialization import (
     tree_deserialize_leaves_tensorstore,
     tree_serialize_leaves_tensorstore,
 )
+from levanter.utils.jax_utils import multihost_broadcast_sync
 from levanter.utils.types import FilterSpec
 
 logger = logging.getLogger(__name__)
@@ -1170,7 +1171,9 @@ def load_checkpoint_or_initialize(
             # now we can load the checkpoint
             try:
                 if discover_latest:
-                    checkpoint_path = latest_checkpoint_path(checkpoint_search_paths[0], *checkpoint_search_paths[1:])
+                    checkpoint_path = agreed_latest_checkpoint_path(
+                        checkpoint_search_paths[0], *checkpoint_search_paths[1:]
+                    )
                 else:
                     if len(checkpoint_search_paths) != 1:
                         raise ValueError("discover_latest=False requires exactly one checkpoint search path")
@@ -1302,6 +1305,21 @@ def latest_checkpoint_path(
     latest = discover_latest_checkpoint(
         checkpoint_path, *additional_paths, exclude_paths=exclude_paths, max_step=max_step
     )
+    if latest is None:
+        search_paths = [str(checkpoint_path)] + [str(path) for path in additional_paths]
+        raise FileNotFoundError(f"Could not discover checkpoint under any of: {search_paths}")
+    return latest
+
+
+def agreed_latest_checkpoint_path(checkpoint_path: PathLike, *additional_paths: PathLike) -> str:
+    """Return process 0's ``latest_checkpoint_path`` on every process. Every process must call it.
+
+    Each process otherwise lists the roots itself. An NFS client caches directory entries for up to
+    ``acdirmax``, so a node can miss the ``metadata.json`` another node just published and restore
+    an older step than the rest, silently mixing two steps' state in one run.
+    """
+    latest = discover_latest_checkpoint(checkpoint_path, *additional_paths) if jax.process_index() == 0 else None
+    latest = multihost_broadcast_sync(latest)
     if latest is None:
         search_paths = [str(checkpoint_path)] + [str(path) for path in additional_paths]
         raise FileNotFoundError(f"Could not discover checkpoint under any of: {search_paths}")
