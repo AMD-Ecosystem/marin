@@ -80,6 +80,7 @@ def test_host_jax_arrays_of_any_dtype_outlive_their_owner_in_both_tiers(tmp_path
 
     for data in taken:
         assert data.dtype == expected.dtype
+        assert data.shape == expected.shape
         np.testing.assert_array_equal(data, expected)
     disk_tier.close()
 
