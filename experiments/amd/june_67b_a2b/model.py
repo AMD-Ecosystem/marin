@@ -24,6 +24,8 @@ Same architecture, parameters and checkpoint layout as ``experiments/june_tpu_67
 - fork overlay: ``MARIN_SHARED_UNDER_DISPATCH`` can move the shared expert's gate/up GEMMs under the MoE's dispatch
   ``all_to_all`` (``SharedUnderDispatch``);
 - fork overlay: ``MARIN_REMAT_SAVE_SHARED=1`` also saves those two GEMMs' outputs (``remat_save_names``);
+- fork overlay: ``MARIN_ROUTER_WGRAD_SPLIT=1`` keeps the router's weight-gradient GEMM apart from the shared expert
+  gate's (``router_wgrad_split``);
 - fork overlay: ``MARIN_LEGACY_LOGISTIC=1`` lowers ``logistic`` (sigmoid, SiLU) on ROCm as JAX did before 4905dd009162
   (``legacy_logistic``).
 
@@ -134,6 +136,7 @@ _ROUTING_RENORM_SUM = 2.5
 # float32 holds every integer up to 2**24 exactly.
 _FLOAT32_EXACT_INTEGERS = 2**24
 SHARED_UNDER_DISPATCH_ENV = "MARIN_SHARED_UNDER_DISPATCH"
+ROUTER_WGRAD_SPLIT_ENV = "MARIN_ROUTER_WGRAD_SPLIT"
 
 
 class SharedUnderDispatch(enum.StrEnum):
@@ -167,6 +170,37 @@ def remat_save_names() -> tuple[str, ...]:
     if flag not in ("0", "1"):
         raise ValueError(f"{REMAT_SAVE_SHARED_ENV} must be 0 or 1, got {flag!r}")
     return (*REMAT_SAVE_NAMES, SHARED_EXPERT_REMAT_SAVE_NAME) if flag == "1" else REMAT_SAVE_NAMES
+
+
+def router_wgrad_split() -> bool:
+    """``MARIN_ROUTER_WGRAD_SPLIT`` (unset or empty: off), read at trace time (fork overlay).
+
+    The router's and the shared expert gate's weight-gradient GEMMs both read the MoE input, so XLA's dot merger joins
+    them into one GEMM over a concatenation of their output gradients ([T, E + shared_dim], written out each layer).
+    With the switch on the router GEMM reads the input through ``_forward_barrier``: in the backward its weight
+    gradient reads another value than the gate's, so the two GEMMs stay apart and nothing is concatenated. Same math;
+    the separate GEMMs reduce in another order."""
+    flag = os.environ.get(ROUTER_WGRAD_SPLIT_ENV) or "0"
+    if flag not in ("0", "1"):
+        raise ValueError(f"{ROUTER_WGRAD_SPLIT_ENV} must be 0 or 1, got {flag!r}")
+    return flag == "1"
+
+
+@jax.custom_vjp
+def _forward_barrier(x):
+    """``x`` through an ``optimization_barrier`` whose backward passes the cotangent through untouched."""
+    return jax.lax.optimization_barrier(x)
+
+
+def _forward_barrier_fwd(x):
+    return _forward_barrier(x), None
+
+
+def _forward_barrier_bwd(_, ct):
+    return (ct,)
+
+
+_forward_barrier.defvjp(_forward_barrier_fwd, _forward_barrier_bwd)
 
 
 def check_supported(cfg: GrugModelConfig) -> None:
@@ -454,7 +488,10 @@ class MoEMLP(eqx.Module):
         token_spec = P(_BATCH_AXES, None)
         valid_sharded = reshard(valid, P(_BATCH_AXES))
         with jax.named_scope("moe_route"):
-            router_logits = jnp.einsum("td,de->te", x_flat, replicate_keeping_reduced(self.router)).astype(jnp.float32)
+            router_in = _forward_barrier(x_flat) if router_wgrad_split() else x_flat
+            router_logits = jnp.einsum("td,de->te", router_in, replicate_keeping_reduced(self.router)).astype(
+                jnp.float32
+            )
             biased_logits = router_logits + jax.lax.stop_gradient(self.router_bias)
             # One expert past the top k: its logit is the QB threshold's offset.
             topk_logits, selected_experts = routing_top_k(biased_logits, k + 1, mesh=mesh, batch_axes=_BATCH_AXES)

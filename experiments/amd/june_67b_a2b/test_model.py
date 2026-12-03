@@ -213,3 +213,53 @@ def test_remat_save_shared_rejects_other_values(monkeypatch):
     monkeypatch.setenv(amd.REMAT_SAVE_SHARED_ENV, "yes")
     with pytest.raises(ValueError):
         amd.remat_save_names()
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    "switch",
+    [
+        amd.ROUTER_WGRAD_SPLIT_ENV,
+        "MARIN_CE_DX_F32_ACC",
+        "MARIN_LEGACY_LOGISTIC",
+    ],
+)
+def test_glue_switches_train_like_the_default(switch, monkeypatch):
+    # Each glue switch only changes how XLA may schedule or round: same parameter tree, loss, routing and gradients up
+    # to float32 rounding, with the shared expert under the dispatch as in best11 and its gate/up saved (R1).
+    monkeypatch.setenv(amd.SHARED_UNDER_DISPATCH_ENV, amd.SharedUnderDispatch.GATE_UP)
+    monkeypatch.setenv(amd.REMAT_SAVE_SHARED_ENV, "1")
+    with use_test_devices(4), jax.set_mesh(compact_grug_mesh(expert_axis_size=2)):
+        tokens = jax.random.randint(jax.random.key(1), (BATCH, CONFIG.max_seq_len), 0, CONFIG.vocab_size)
+        loss_weight = jnp.ones(tokens.shape).at[:, -1].set(0)
+        mask = AttentionMask(is_causal=True)
+        model = jax.jit(amd.Transformer.init, static_argnums=0)(CONFIG, key=jax.random.key(0))
+        monkeypatch.delenv(switch, raising=False)
+        want_loss, want_metrics, want_grads, want_all_reduces = _loss_and_grads(model, tokens, loss_weight, mask)
+        monkeypatch.setenv(switch, "1")
+        loss, metrics, grads, all_reduces = _loss_and_grads(model, tokens, loss_weight, mask)
+
+    np.testing.assert_allclose(loss, want_loss, rtol=1e-6)
+    for key in (amd.MOE_DROPPED_ASSIGNMENTS_METRIC, amd.MOE_SKIPPED_PADDING_ASSIGNMENTS_METRIC):
+        np.testing.assert_array_equal(metrics[key], want_metrics[key])
+    assert _reduced_types(all_reduces) == _reduced_types(want_all_reduces)
+    for (path, g), (_, want) in zip(
+        jax.tree_util.tree_flatten_with_path(grads)[0], jax.tree_util.tree_flatten_with_path(want_grads)[0], strict=True
+    ):
+        g, want = np.asarray(g, np.float64), np.asarray(want, np.float64)
+        assert np.linalg.norm(g - want) <= 1e-6 * max(np.linalg.norm(want), 1e-30), jax.tree_util.keystr(path)
+
+
+def test_router_wgrad_split_reads_the_router_input_through_a_barrier(monkeypatch):
+    monkeypatch.setenv(amd.SHARED_UNDER_DISPATCH_ENV, amd.SharedUnderDispatch.GATE_UP)
+    x = jnp.ones((8, 4))
+
+    def barriers(fn) -> int:
+        return jax.jit(jax.grad(lambda v: jnp.sum(fn(v) ** 2))).lower(x).as_text().count("optimization_barrier")
+
+    # The barrier is in the forward only: the cotangent passes through it untouched.
+    assert barriers(amd._forward_barrier) == 1
+    np.testing.assert_array_equal(jax.grad(lambda v: jnp.sum(amd._forward_barrier(v) ** 2))(x), 2 * x)
+    monkeypatch.setenv(amd.ROUTER_WGRAD_SPLIT_ENV, "on")
+    with pytest.raises(ValueError):
+        amd.router_wgrad_split()
