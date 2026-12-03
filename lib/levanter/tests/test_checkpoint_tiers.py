@@ -4,6 +4,7 @@
 import gc
 import math
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -80,6 +81,24 @@ def test_host_jax_arrays_of_any_dtype_outlive_their_owner_in_both_tiers(tmp_path
     for data in taken:
         assert data.dtype == expected.dtype
         np.testing.assert_array_equal(data, expected)
+    disk_tier.close()
+
+
+def test_snapshots_of_an_array_still_being_computed_hold_its_final_values(tmp_path):
+    @jax.jit
+    def slow(x):
+        return jax.lax.fori_loop(0, 40, lambda _, y: jnp.tanh(y @ y.T) + 1.0, x)
+
+    x = jnp.full((800, 800), 1e-3, dtype=jnp.float32)
+    expected = np.asarray(slow(x))
+    disk_tier = LocalDiskTier(str(tmp_path))
+    snapshots = [HostMemoryTier(1 << 30).snapshot(0), disk_tier.snapshot(1)]
+    for snapshot in snapshots:
+        # Dispatched asynchronously, like a device-to-host copy still in flight.
+        snapshot.put(slow(x))
+
+    for snapshot in snapshots:
+        np.testing.assert_array_equal(snapshot.take(), expected)
     disk_tier.close()
 
 
