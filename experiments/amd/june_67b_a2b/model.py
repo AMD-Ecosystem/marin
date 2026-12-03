@@ -26,6 +26,7 @@ Same architecture, parameters and checkpoint layout as ``experiments/june_tpu_67
 - fork overlay: ``MARIN_REMAT_SAVE_SHARED=1`` also saves those two GEMMs' outputs (``remat_save_names``);
 - fork overlay: ``MARIN_ROUTER_WGRAD_SPLIT=1`` keeps the router's weight-gradient GEMM apart from the shared expert
   gate's (``router_wgrad_split``);
+- fork overlay: ``MARIN_W13_PARAM=1`` makes the expert gate and up weights one parameter (``w13_param``);
 - fork overlay: ``MARIN_LEGACY_LOGISTIC=1`` lowers ``logistic`` (sigmoid, SiLU) on ROCm as JAX did before 4905dd009162
   (``legacy_logistic``).
 
@@ -137,6 +138,7 @@ _ROUTING_RENORM_SUM = 2.5
 _FLOAT32_EXACT_INTEGERS = 2**24
 SHARED_UNDER_DISPATCH_ENV = "MARIN_SHARED_UNDER_DISPATCH"
 ROUTER_WGRAD_SPLIT_ENV = "MARIN_ROUTER_WGRAD_SPLIT"
+W13_PARAM_ENV = "MARIN_W13_PARAM"
 
 
 class SharedUnderDispatch(enum.StrEnum):
@@ -170,6 +172,18 @@ def remat_save_names() -> tuple[str, ...]:
     if flag not in ("0", "1"):
         raise ValueError(f"{REMAT_SAVE_SHARED_ENV} must be 0 or 1, got {flag!r}")
     return (*REMAT_SAVE_NAMES, SHARED_EXPERT_REMAT_SAVE_NAME) if flag == "1" else REMAT_SAVE_NAMES
+
+
+def w13_param() -> bool:
+    """``MARIN_W13_PARAM`` (unset or empty: off), read by ``Transformer.init`` (fork overlay): the expert gate and up
+    weights are one parameter ``expert_mlp.w_gate_up`` [E, D, 2I] with the split init's values side by side, so no step
+    concatenates them (and no remat save of the concatenation is live). Same values and math per element; the
+    parameter tree changes, so optimizers that orthogonalize per leaf (MuonH), the global-norm clip and the checkpoint
+    layout see one leaf where there were two. ``slurm_train`` refuses it."""
+    flag = os.environ.get(W13_PARAM_ENV) or "0"
+    if flag not in ("0", "1"):
+        raise ValueError(f"{W13_PARAM_ENV} must be 0 or 1, got {flag!r}")
+    return flag == "1"
 
 
 def router_wgrad_split() -> bool:
@@ -461,6 +475,7 @@ class MoEMLP(eqx.Module):
                 capacity_factor=cfg.capacity_factor,
                 pooled_transport_capacity_factor=cfg.pooled_transport_capacity_factor,
                 num_expert_waves=cfg.num_expert_waves,
+                fused_gate_up=w13_param(),
             ),
             cfg=cfg,
         )

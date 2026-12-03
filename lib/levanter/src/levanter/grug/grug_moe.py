@@ -14,6 +14,7 @@ Implementation overview:
   keeps the stable public API used by Grug model code and benchmarks.
 """
 
+import dataclasses
 from collections.abc import Callable
 from functools import partial
 from typing import Any, cast
@@ -67,6 +68,7 @@ from levanter.grug.sharding import (
     _axis_names,
     _token_spec_from_x,
     _current_mesh,
+    _current_sharding,
     _drop_absent_mesh_axes,
     _mesh_axis_size,
     _mesh_has_axis,
@@ -454,10 +456,15 @@ MOE_W13_REMAT_SAVE_NAME = "grug_moe_w13"
 
 
 class MoEExpertMlp(eqx.Module):
-    """Expert MLP weights for routed MoE calls."""
+    """Expert MLP weights for routed MoE calls.
 
-    w_gate: jax.Array
-    w_up: jax.Array
+    The gate and up weights are two leaves ``w_gate`` and ``w_up`` [E, D, I], or with ``fused_gate_up=True`` at init
+    one leaf ``w_gate_up`` [E, D, 2I] (gate columns first) that the up projection reads as it is, with no per-call
+    concatenation (fork overlay). Optimizers that treat each leaf as one matrix (Muon's Newton-Schulz) then see the
+    two halves as one."""
+
+    w_gate: jax.Array | None
+    w_up: jax.Array | None
     w_down: jax.Array
     implementation: MoeImplementation = eqx.field(static=True)
     activation: MoeActivation = eqx.field(static=True)
@@ -466,6 +473,7 @@ class MoEExpertMlp(eqx.Module):
     expert_chunks: int = eqx.field(static=True, default=1)
     num_expert_waves: int = eqx.field(static=True, default=1)
     combine_in_fp32: bool = eqx.field(static=True, default=False)
+    w_gate_up: jax.Array | None = None
 
     @staticmethod
     def init(
@@ -484,15 +492,27 @@ class MoEExpertMlp(eqx.Module):
         num_expert_waves: int = 1,
         combine_in_fp32: bool = False,
         pspecs: MoEExpertMlpPspecs = MoEExpertMlpPspecs(),
+        fused_gate_up: bool = False,
     ) -> "MoEExpertMlp":
         resolved_implementation = resolve_moe_implementation(implementation)
         k_gate, k_up, k_down = jax.random.split(key, 3)
         # `w_gate`/`w_up` contract over `hidden_dim`, so their fan-in moves when the experts run
         # in a latent space; `w_down` contracts over `intermediate_dim` and is unaffected.
         gate_up_std = initializer_std if gate_up_initializer_std is None else gate_up_initializer_std
+        w_gate = _init_weight(k_gate, (num_experts, hidden_dim, intermediate_dim), gate_up_std, pspecs.w_gate_up)
+        w_up = _init_weight(k_up, (num_experts, hidden_dim, intermediate_dim), gate_up_std, pspecs.w_gate_up)
+        w_gate_up = None
+        if fused_gate_up:
+            # The same values as the split leaves, side by side.
+            w_gate_up = jnp.concatenate([w_gate, w_up], axis=-1)
+            sharding = _current_sharding(pspecs.w_gate_up)
+            if sharding is not None:
+                w_gate_up = reshard(w_gate_up, sharding)
+            w_gate = w_up = None
         return MoEExpertMlp(
-            w_gate=_init_weight(k_gate, (num_experts, hidden_dim, intermediate_dim), gate_up_std, pspecs.w_gate_up),
-            w_up=_init_weight(k_up, (num_experts, hidden_dim, intermediate_dim), gate_up_std, pspecs.w_gate_up),
+            w_gate=w_gate,
+            w_up=w_up,
+            w_gate_up=w_gate_up,
             w_down=_init_weight(k_down, (num_experts, intermediate_dim, hidden_dim), initializer_std, pspecs.w_down),
             implementation=resolved_implementation,
             activation=activation,
@@ -518,7 +538,10 @@ class MoEExpertMlp(eqx.Module):
         dispatch_tie: Any = None,
     ) -> Any:
         """``moe_mlp`` with these weights; with ``grad_acc`` it returns ``(result, grad_acc)``."""
-        w_gate_up = checkpoint_name(jnp.concatenate([self.w_gate, self.w_up], axis=-1), MOE_W13_REMAT_SAVE_NAME)
+        if self.w_gate_up is not None:
+            w_gate_up = self.w_gate_up
+        else:
+            w_gate_up = checkpoint_name(jnp.concatenate([self.w_gate, self.w_up], axis=-1), MOE_W13_REMAT_SAVE_NAME)
         return moe_mlp(
             x,
             selected_experts,
@@ -799,12 +822,9 @@ def moe_mlp(
         out_specs = (token_spec, CapacityDrops(sender_dropped=drops_spec, receiver_dropped=drops_spec))
         args = (x, selected_experts, combine_weights, token_valid, w_up_gate, w_down)
         if grad_acc is not None:
-            acc_specs = ExpertGradAccumulator(
-                jax.typeof(grad_acc.w_gate).sharding.spec,
-                jax.typeof(grad_acc.w_up).sharding.spec,
-                jax.typeof(grad_acc.w_down).sharding.spec,
-                P(),
-                grad_acc.mode,
+            acc_specs = dataclasses.replace(
+                jax.tree.map(lambda a: jax.typeof(a).sharding.spec, dataclasses.replace(grad_acc, layer=None)),
+                layer=P(),
             )
             in_specs, out_specs, args = (*in_specs, acc_specs), (*out_specs, acc_specs), (*args, grad_acc)
         if dispatch_tie is not None:

@@ -22,6 +22,7 @@ of ``flydsl_expert`` instead (gathered A rows, scatter epilogues, and expert wei
 with an ``ExpertGradAccumulator``), with the same values and gradients.
 """
 
+import dataclasses
 import math
 from collections.abc import Callable
 from typing import Any, NamedTuple, cast
@@ -462,12 +463,15 @@ def _moe_mlp_ep_ring_filtered_local(
 
 
 def _acc_args(grad_acc: ExpertGradAccumulator | None, which: str) -> dict[str, Any]:
-    """The ``acc``/``layer``/``mode`` keywords of the up (``which="w13"``, w_gate | w_up as two column halves) or down
-    (``"w2"``) projection that folds its weight gradient into this shard's block of ``grad_acc``."""
+    """The ``acc``/``layer``/``mode`` keywords of the up (``which="w13"``: w_gate | w_up as two column halves, or the
+    fused w_gate_up as one array) or down (``"w2"``) projection that folds its weight gradient into this shard's block
+    of ``grad_acc``."""
     if grad_acc is None:
         return {}
-    if which == "w13":
-        acc: Any = (local_view(grad_acc.w_gate), local_view(grad_acc.w_up))
+    if which == "w13" and grad_acc.w_gate_up is not None:
+        acc: Any = local_view(grad_acc.w_gate_up)
+    elif which == "w13":
+        acc = (local_view(grad_acc.w_gate), local_view(grad_acc.w_up))
     else:
         acc = local_view(grad_acc.w_down)
     return {"acc": acc, "layer": grad_acc.layer, "mode": grad_acc.mode}
@@ -481,11 +485,9 @@ def _acc_result(
     if grad_acc is None or grad_acc.mode == "final":
         return cast(jax.Array, result), grad_acc
     out, acc = cast(tuple[jax.Array, Any], result)
+    if which == "w13" and grad_acc.w_gate_up is not None:
+        return out, dataclasses.replace(grad_acc, w_gate_up=from_local_view(acc))
     if which == "w13":
         w_gate, w_up = acc
-        return out, ExpertGradAccumulator(
-            from_local_view(w_gate), from_local_view(w_up), grad_acc.w_down, grad_acc.layer, grad_acc.mode
-        )
-    return out, ExpertGradAccumulator(
-        grad_acc.w_gate, grad_acc.w_up, from_local_view(acc), grad_acc.layer, grad_acc.mode
-    )
+        return out, dataclasses.replace(grad_acc, w_gate=from_local_view(w_gate), w_up=from_local_view(w_up))
+    return out, dataclasses.replace(grad_acc, w_down=from_local_view(acc))

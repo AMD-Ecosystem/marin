@@ -10,6 +10,7 @@ float32 pass. ``ExpertGradAccumulator`` carries the sums into ``ring_filtered`` 
 backward, inside jax-flydsl's ``grouped_gemm_bf16_wgrad_accum``.
 """
 
+import dataclasses
 from typing import Any, Literal, TypeAlias
 
 import equinox as eqx
@@ -27,7 +28,8 @@ class ExpertGradAccumulator(eqx.Module):
 
     Each sum is ``[L, S, E, ...]``: L layers, then one row per batch shard holding that device's partial sum (the
     ``unreduced`` gradient as an ordinary array, so it can cross a ``shard_map``), then the weight's own expert-sharded
-    shape. ``w_gate`` and ``w_up`` are ``[L, S, E, D, I]`` and ``w_down`` is ``[L, S, E, I, D]``.
+    shape. ``w_gate`` and ``w_up`` are ``[L, S, E, D, I]`` and ``w_down`` is ``[L, S, E, I, D]``; for a fused expert
+    gate|up weight (``MoEExpertMlp.w_gate_up``) both are None and ``w_gate_up`` is ``[L, S, E, D, 2I]`` (fork overlay).
 
     ``layer`` is the scan's layer index, set per layer. ``mode`` (``GradAccumulation``): with "init" and "accum" the MoE
     returns the sums and its backward sets or adds each weight gradient into the cotangent of those returned sums, which
@@ -35,17 +37,22 @@ class ExpertGradAccumulator(eqx.Module):
     are only read: each expert weight's own cotangent is the bf16 sum including this gradient.
     """
 
-    w_gate: jax.Array
-    w_up: jax.Array
+    w_gate: jax.Array | None
+    w_up: jax.Array | None
     w_down: jax.Array
     layer: jax.Array | None = None
     mode: GradAccumulation = eqx.field(static=True, default="accum")
+    w_gate_up: jax.Array | None = None
+
+    def __check_init__(self):
+        if (self.w_gate_up is None) == (self.w_gate is None or self.w_up is None):
+            raise ValueError("an ExpertGradAccumulator holds w_gate and w_up, or w_gate_up")
 
     def at_layer(self, layer: jax.Array) -> "ExpertGradAccumulator":
-        return ExpertGradAccumulator(self.w_gate, self.w_up, self.w_down, layer, self.mode)
+        return dataclasses.replace(self, layer=layer)
 
     def without_layer(self) -> "ExpertGradAccumulator":
-        return ExpertGradAccumulator(self.w_gate, self.w_up, self.w_down, None, self.mode)
+        return dataclasses.replace(self, layer=None)
 
 
 def local_view(x: jax.Array) -> jax.Array:

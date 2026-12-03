@@ -9,6 +9,7 @@ import concurrent.futures
 import dataclasses
 import re
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jmp
@@ -26,6 +27,7 @@ from levanter.optim.config import AdamConfig
 from levanter.testing.devices import use_test_devices
 from levanter.utils.logging import LoadingTimeTrackerIterator
 
+from experiments.amd.june_67b_a2b import model as amd
 from experiments.amd.june_67b_a2b import train
 from experiments.amd.june_67b_a2b.parallel import mark_batch_reduced
 from experiments.june_tpu_67b_a2b.moe.model import GrugModelConfig
@@ -503,3 +505,76 @@ def test_in_kernel_expert_gradient_sums_match_the_scan_sums(accumulation_runs, m
             for a, b in zip(jax.tree.leaves(state.params), jax.tree.leaves(want.params), strict=True):
                 np.testing.assert_array_equal(np.asarray(a), b)
     assert losses == baseline.losses
+
+
+def _fused_gate_up(params):
+    """``params`` (split expert gate/up) in the ``MARIN_W13_PARAM`` layout: one ``w_gate_up`` leaf, gate columns
+    first."""
+    expert_mlp = params.stacked_blocks.stacked.mlp.expert_mlp
+    fused = dataclasses.replace(
+        expert_mlp, w_gate=None, w_up=None, w_gate_up=np.concatenate([expert_mlp.w_gate, expert_mlp.w_up], axis=-1)
+    )
+    return eqx.tree_at(lambda t: t.stacked_blocks.stacked.mlp.expert_mlp, params, fused)
+
+
+def _fused_run(monkeypatch, *, zero1: bool, optimizer, steps: int):
+    monkeypatch.setenv(amd.W13_PARAM_ENV, "1")
+    with jax.set_mesh(_accumulation_mesh()):
+        state = jax.jit(
+            lambda k: train.initial_state(
+                ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=zero1
+            )
+        )(jax.random.key(0))
+        assert state.params.stacked_blocks.stacked.mlp.expert_mlp.w_gate is None
+        train_step = train._make_train_step(
+            optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=zero1
+        )
+        states, losses = [], []
+        for _ in range(steps):
+            state, metrics, _ = train_step(state, PADDED_BATCH)
+            states.append(jax.tree.map(np.asarray, state.params))
+            losses.append(float(metrics["train/loss"]))
+    return states, losses
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize(("zero1", "in_kernel"), [(False, False), (True, False), (False, True), (True, True)])
+def test_fused_expert_gate_up_parameter_trains_like_the_split_one(accumulation_runs, monkeypatch, zero1, in_kernel):
+    """Fork overlay: ``MARIN_W13_PARAM=1`` starts from the split weights side by side and, with an optimizer that
+    works per element, takes the same two steps bit for bit: with ZeRO-1 and with the in-kernel expert sums (their
+    XLA reference form on CPU, accumulating one fused array)."""
+    (baseline,) = accumulation_runs((2, zero1, MIXED_POLICY))
+    if in_kernel:
+        monkeypatch.setattr(flydsl_expert, "expert_gemm", lambda: "reference")
+    states, losses = _fused_run(monkeypatch, zero1=zero1, optimizer=OPTIMIZER, steps=len(baseline.states))
+    assert losses == baseline.losses
+    for got, want in zip(states, baseline.states, strict=True):
+        want = _fused_gate_up(want.params)
+        assert jax.tree.structure(got) == jax.tree.structure(want)
+        for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want), strict=True):
+            np.testing.assert_array_equal(a, b, err_msg=jax.tree_util.keystr(path))
+
+
+@pytest.mark.timeout(600)
+def test_fused_expert_gate_up_moves_the_global_norm_clip_by_rounding_only(monkeypatch):
+    """With Adam's global-norm clip the gradient norm sums one leaf where it summed two: the clip scale, and with it
+    every update, can move by float32 rounding, no more."""
+    optimizer = AdamConfig(learning_rate=1e-2, warmup=0.0, max_grad_norm=1e-3).build(10)
+    with use_test_devices(4):
+        with jax.set_mesh(_accumulation_mesh()):
+            monkeypatch.delenv(amd.W13_PARAM_ENV, raising=False)
+            state = jax.jit(
+                lambda k: train.initial_state(
+                    ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=True
+                )
+            )(jax.random.key(0))
+            step = train._make_train_step(
+                optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=True
+            )
+            state, metrics, _ = step(state, PADDED_BATCH)
+            want_params, want_loss = jax.tree.map(np.asarray, state.params), float(metrics["train/loss"])
+        (got,), (loss,) = _fused_run(monkeypatch, zero1=True, optimizer=optimizer, steps=1)
+    assert loss == want_loss
+    want = _fused_gate_up(want_params)
+    for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_allclose(a, b, rtol=4 * np.finfo(np.float32).eps, atol=0, err_msg=jax.tree_util.keystr(path))
