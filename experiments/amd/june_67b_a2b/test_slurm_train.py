@@ -213,3 +213,19 @@ def test_loader_yields_sharded_whole_windows_without_repeats(tmp_path, seq_len, 
         held = data.validation_sets(hax.Axis("position", seq_len))[slurm_train.TRAIN_COMPONENT].as_sync_dataset()
         held = {int(held[i].tokens.array[0]) // seq_len for i in range(len(held))}
         assert len(held) == held_out and not held & set(windows), "eval windows overlap training windows"
+
+
+def test_adamw_can_run_the_benchmarks_optimizer(tmp_path):
+    """Fork overlay: with ``--lr-schedule cosine --warmup 0 --min-lr-ratio 0.1`` the real-data run's AdamW is the
+    synthetic benchmark's (``--repeat-batches`` convergence checks), so the two recipes differ only in their data."""
+    step_tokens = BATCH * SEQ_LEN
+    argv = train_argv(tmp_path, step_tokens + 10_000, "--train-tokens", str(step_tokens), "--optimizer", "adamw")
+    recipe = ("--learning-rate", "3e-4", "--lr-schedule", "cosine", "--warmup", "0", "--min-lr-ratio", "0.1")
+    train = slurm_train.build_run_config(slurm_train.parse_args([*argv, *recipe, "--z-loss-weight", "0"]))
+    benchmark = synthetic_benchmark.build_run_config(
+        synthetic_benchmark.parse_args([*BEST7_ARGV, "--steps", "1", "--learning-rate", "3e-4"])
+    )
+    assert train.optimizer == benchmark.optimizer
+    assert train.trainer.z_loss_weight == benchmark.trainer.z_loss_weight == 0.0
+    with pytest.raises(ValueError, match="adamw"):
+        slurm_train.build_run_config(slurm_train.parse_args([*argv[:-1], "muonh", "--lr-schedule", "cosine"]))
