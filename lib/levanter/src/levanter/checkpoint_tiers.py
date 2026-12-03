@@ -143,7 +143,8 @@ class LocalDiskSnapshot(_OneShot):
         self._dtype: np.dtype | None = None
 
     def put(self, data: HostData) -> None:
-        host = np.ascontiguousarray(_host_view(data))
+        host = _host_view(data)
+        # tofile writes C order whatever the layout; ascontiguousarray would also turn a scalar into shape (1,).
         host.tofile(self.path)
         self._shape, self._dtype = host.shape, host.dtype
         self._ready.set()
