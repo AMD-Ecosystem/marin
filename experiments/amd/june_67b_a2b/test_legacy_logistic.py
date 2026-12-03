@@ -3,6 +3,8 @@
 
 """``MARIN_LEGACY_LOGISTIC``: the ROCm lowering of ``logistic`` with the switch on and off, lowered on CPU."""
 
+import re
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -17,6 +19,12 @@ def _lowered(fn, x, platform: str) -> str:
     # JAX caches the lowering of jitted callees (jax.nn.silu) per process, whatever the switch says.
     jax.clear_caches()
     return jax.jit(fn).trace(x).lower(lowering_platforms=(platform,)).as_text()
+
+
+def _ops(text: str) -> list[str]:
+    """The StableHLO op sequence without constants and their broadcasts: newer JAX's CPU rule shares one broadcast 1
+    (``full_like``) where the pre-4905dd009162 rule builds two (``_const``), which XLA's CSE makes the same HLO."""
+    return [op for op in re.findall(r"stablehlo\.(\w+)", text) if op not in ("constant", "broadcast_in_dim")]
 
 
 def _subnormal_preserving(x, accuracy):
@@ -36,7 +44,7 @@ def test_switch_lowers_logistic_on_rocm_as_jax_does_on_cpu(fn, dtype, monkeypatc
     monkeypatch.setenv(legacy_logistic.LEGACY_LOGISTIC_ENV, "1")
     rocm = _lowered(fn, x, "rocm")
     assert "select" not in rocm
-    assert rocm == _lowered(fn, x, "cpu")
+    assert _ops(rocm) == _ops(_lowered(fn, x, "cpu"))
 
 
 def test_switch_off_keeps_jax_rocm_lowering(monkeypatch):
@@ -49,7 +57,7 @@ def test_switch_off_keeps_jax_rocm_lowering(monkeypatch):
     monkeypatch.setenv(legacy_logistic.LEGACY_LOGISTIC_ENV, "0")
     assert _lowered(jax.nn.silu, x, "rocm") == off
     monkeypatch.setenv(legacy_logistic.LEGACY_LOGISTIC_ENV, "1")
-    assert _lowered(jax.nn.silu, x, "rocm") == _lowered(jax.nn.silu, x, "cpu")
+    assert _ops(_lowered(jax.nn.silu, x, "rocm")) == _ops(_lowered(jax.nn.silu, x, "cpu"))
 
 
 def test_backward_is_jax_jvp_rule(monkeypatch):
