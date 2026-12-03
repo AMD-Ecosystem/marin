@@ -23,7 +23,7 @@ Optimizer (``--optimizer``):
   matrices, AdamH on the output projection, Adam on embeddings, router and norms (``rmsnorm_to_adam``, as the June
   cooldown run), 1% warmup, linear decay to 5% of the peak (the June runs' floor), no clipping, logit z-loss 1e-4.
 - ``adamw``: Levanter's AdamW (the benchmark's optimizer, so its step time is the measured one) with an explicit
-  ``--learning-rate``, 1% warmup and linear decay to 10%.
+  ``--learning-rate``, 1% warmup and linear decay to 10% (``--lr-schedule`` picks another decay).
 
 MuonH's dense Newton-Schulz runs on every GPU by default; ``--muonh-dense-ns packed`` spreads it over the GPUs
 (``--muonh-dense-ns-scope``: within each node or over all of them) and, unless ``--no-muonh-dense-zero``, shards the
@@ -102,6 +102,7 @@ JUNE_MIN_LR_RATIO = 0.05
 JUNE_Z_LOSS_WEIGHT = 1e-4
 ADAMW_MIN_LR_RATIO = 0.1
 DEFAULT_WARMUP = 0.01
+ADAMW_LR_SCHEDULES = ("linear", "cosine", "constant")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -154,6 +155,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--min-lr-ratio",
         type=float,
         help=f"Final LR / peak (default: {JUNE_MIN_LR_RATIO} for muonh, {ADAMW_MIN_LR_RATIO} for adamw).",
+    )
+    run.add_argument(
+        "--lr-schedule",
+        choices=ADAMW_LR_SCHEDULES,
+        help="adamw only: the LR decay after warmup (default linear). cosine with --warmup 0 --min-lr-ratio 0.1 "
+        "--z-loss-weight 0 is the synthetic benchmark's AdamConfig.",
     )
     run.add_argument("--z-loss-weight", type=float, default=JUNE_Z_LOSS_WEIGHT, help="Logit z-loss weight.")
     add_muonh_arguments(run)
@@ -327,6 +334,8 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
     """The schedule's length comes from the trainer's step count, which the budget sets."""
     check_muonh_arguments(args)
     if args.optimizer == "muonh":
+        if args.lr_schedule is not None:
+            raise ValueError("--lr-schedule is for --optimizer adamw")
         heuristic = MoeMuonHHeuristic(min_lr_ratio=JUNE_MIN_LR_RATIO)
         config = heuristic.build_muonh_config(batch_size, float(args.train_tokens), hidden_dim, seq_len=seq_len)
         config = dataclasses.replace(config, rmsnorm_to_adam=True, warmup=args.warmup)
@@ -349,7 +358,7 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
     return AdamConfig(
         learning_rate=args.learning_rate,
         warmup=args.warmup,
-        lr_schedule="linear",
+        lr_schedule=args.lr_schedule or "linear",
         min_lr_ratio=ADAMW_MIN_LR_RATIO if args.min_lr_ratio is None else args.min_lr_ratio,
     )
 
