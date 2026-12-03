@@ -59,6 +59,7 @@ from levanter.eval import cb_tagged_evaluate
 from levanter.grug._moe import flydsl_expert
 from levanter.grug._moe.grad_accum import ExpertGradAccumulator
 from levanter.grug.attention import AttentionMask, token_validity_from_attention_mask
+from levanter.grug.grug_moe import MOE_DROPPED_ASSIGNMENTS_METRIC
 from levanter.grug.sharding import _mesh_axis_size, compact_grug_mesh
 from levanter.optim.config import AdamConfig, OptimizerConfig
 from levanter.schedule import IntSchedule
@@ -68,6 +69,7 @@ from levanter.utils.hf_utils import byte_length_of_token
 from levanter.utils.jax_utils import parameter_count
 from levanter.utils.logging import LoadingTimeTrackerIterator
 
+from experiments.amd.june_67b_a2b import losscheck_logging
 from experiments.amd.june_67b_a2b.model import LossTerms, Transformer, summarize_loss_metrics
 from experiments.amd.june_67b_a2b.parallel import (
     LayerRouting,
@@ -249,7 +251,10 @@ def _make_train_step(
     zero1: bool,
     watch_config: WatchConfig | None = None,
     diagnose_numerics: bool = False,
+    losscheck: losscheck_logging.LosscheckLogging | None = None,
 ):
+    """The jitted train step. Fork overlay: with ``losscheck`` (``MARIN_LOSSCHECK_LOGGING=1``) it also returns the
+    ``losscheck/`` gradient-norm, Adam and MoE statistics (``losscheck_logging``); the step's math is unchanged."""
     if microbatches < 1:
         raise ValueError(f"microbatches must be at least 1, got {microbatches}")
     if zero1 and microbatches < 2:
@@ -308,6 +313,9 @@ def _make_train_step(
         updates, opt_state = optimizer.update(grads, state.opt_state, qb_params)
         metrics[_OPTIMIZER_HYPERPARAMS_KEY] = _optimizer_hyperparams(opt_state)
         params = optax.apply_updates(qb_params, updates)
+        if losscheck is not None:
+            metrics.update(losscheck.step_metrics(grads=grads, params=qb_params, updates=updates, opt_state=opt_state))
+            metrics[losscheck_logging.DROPPED_PER_LAYER_KEY] = metrics[MOE_DROPPED_ASSIGNMENTS_METRIC]
         if diagnose_numerics:
             metrics.update(
                 {
@@ -405,6 +413,8 @@ def _combine_microbatch_router_metrics(stacked: dict[str, jax.Array], token_shar
     }
     if "router_z_loss_per_layer" in stacked:
         out["router_z_loss_per_layer"] = weighted_sum(stacked["router_z_loss_per_layer"])
+    if losscheck_logging.EXPERT_COUNTS_METRIC in stacked:
+        out[losscheck_logging.EXPERT_COUNTS_METRIC] = jnp.sum(stacked[losscheck_logging.EXPERT_COUNTS_METRIC], axis=0)
     return out
 
 
@@ -847,6 +857,7 @@ def _fetch_step_metrics(metrics: dict, diagnose_numerics: bool) -> dict:
         keys += [*_NUMERIC_DIAGNOSTIC_KEYS, "train/supervised_tokens"]
     keys += [key for key in metrics if _is_router_metric(key)]
     keys += [key for key in (EVAL_CROSS_ENTROPY_SUM_KEY, EVAL_LOSS_WEIGHT_SUM_KEY) if key in metrics]
+    keys += [key for key in metrics if key.startswith(losscheck_logging.PREFIX)]
     return jax.device_get({key: metrics[key] for key in keys})
 
 
@@ -1082,6 +1093,9 @@ def _train_loop(
             if router_metrics:
                 levanter.tracker.log(router_metrics, step=record.step)
             levanter.tracker.log({"train/cross_entropy_loss": host["train/cross_entropy_loss"]}, step=record.step)
+            losscheck_metrics = losscheck_logging.host_metrics(host)
+            if losscheck_metrics:
+                levanter.tracker.log(losscheck_metrics, step=record.step)
             if EVAL_CROSS_ENTROPY_SUM_KEY in host:
                 assert step_eval is not None
                 eval_metrics = _logged_eval_metrics(host, step_eval.prefix, step_eval.byte_count)
@@ -1168,6 +1182,16 @@ def _run_grug_local(config: GrugRunConfig, *, step_hooks: Sequence[Callable[[cal
         raise ValueError("trainer.id was not initialized")
 
     optimizer = config.optimizer.build(trainer.num_train_steps)
+    losscheck = (
+        losscheck_logging.LosscheckLogging.from_optimizer_config(config.optimizer)
+        if losscheck_logging.losscheck_logging()
+        else None
+    )
+    if losscheck is not None:
+        logger.info(
+            "%s=1: logging the gradient norm, Adam and MoE statistics every step",
+            losscheck_logging.LOSSCHECK_LOGGING_ENV,
+        )
     watch_config = trainer.watch
     train_step = _make_train_step(
         optimizer,
@@ -1178,6 +1202,7 @@ def _run_grug_local(config: GrugRunConfig, *, step_hooks: Sequence[Callable[[cal
         diagnose_numerics=config.trainer.diagnose_numerics,
         microbatches=config.trainer.microbatches,
         zero1=config.trainer.zero1,
+        losscheck=losscheck,
     )
 
     data_key, model_key = jax.random.split(jax.random.PRNGKey(trainer.seed), 2)
