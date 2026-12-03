@@ -60,6 +60,7 @@ from levanter.tracker.json_logger import JsonLoggerConfig
 from levanter.tracker.wandb import WandbConfig
 from rigging.log_setup import configure_logging
 
+from experiments.amd.june_67b_a2b.model import W13_PARAM_ENV, w13_param
 from experiments.amd.june_67b_a2b.run_config import (
     StepTimes,
     add_run_arguments,
@@ -304,6 +305,9 @@ def trackers(args: argparse.Namespace, run_id: str) -> TrackerConfig | tuple[Tra
 
 
 def build_run_config(args: argparse.Namespace) -> GrugRunConfig:
+    if w13_param():
+        # One fused gate|up leaf changes MuonH's per-matrix step and the checkpoint layout; neither is handled here.
+        raise ValueError(f"{W13_PARAM_ENV}=1 is for the synthetic benchmark only; unset it for real-data training")
     model, default_mp = build_model(args)
     if args.vocab_size is not None:
         model = dataclasses.replace(model, vocab_size=args.vocab_size)

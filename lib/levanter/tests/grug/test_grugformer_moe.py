@@ -918,6 +918,31 @@ def test_moe_expert_mlp_init_matches_across_backends():
     np.testing.assert_allclose(np.asarray(sonic_mlp.w_down), np.asarray(scatter_mlp.w_down), rtol=1e-5, atol=1e-5)
 
 
+def test_fused_gate_up_expert_mlp_is_the_split_one_side_by_side():
+    """Fork overlay: ``fused_gate_up=True`` holds the split init's gate and up weights as one leaf, and the MLP's output
+    and gradients are the split one's (the fused weight's gradient is the two halves' side by side)."""
+    kwargs = dict(num_experts=4, hidden_dim=16, intermediate_dim=24, initializer_std=0.02, key=jax.random.key(27))
+    split = MoEExpertMlp.init(**kwargs, implementation="ring")
+    fused = MoEExpertMlp.init(**kwargs, implementation="ring", fused_gate_up=True)
+    assert fused.w_gate is None and fused.w_up is None
+    np.testing.assert_array_equal(fused.w_gate_up, jnp.concatenate([split.w_gate, split.w_up], axis=-1))
+    np.testing.assert_array_equal(fused.w_down, split.w_down)
+
+    x, selected_experts, combine_weights, _, _ = _make_inputs(
+        key=jax.random.key(28), tokens=8, hidden_dim=16, intermediate_dim=24, num_experts=4, topk=2
+    )
+
+    def loss(mlp):
+        return jnp.sum(mlp(x, selected_experts, combine_weights) ** 2)
+
+    with jax.set_mesh(_make_dense_mesh()):
+        want_value, want_grads = jax.value_and_grad(loss)(split)
+        value, grads = jax.value_and_grad(loss)(fused)
+    np.testing.assert_array_equal(value, want_value)
+    np.testing.assert_array_equal(grads.w_gate_up, jnp.concatenate([want_grads.w_gate, want_grads.w_up], axis=-1))
+    np.testing.assert_array_equal(grads.w_down, want_grads.w_down)
+
+
 def test_moe_mlp_sonic_backend_reports_missing_optional_dependencies():
     optional_modules = ("jax_triton", "triton")
     if all(importlib.util.find_spec(module) is not None for module in optional_modules):
