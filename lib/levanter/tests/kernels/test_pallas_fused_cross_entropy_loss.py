@@ -1230,6 +1230,70 @@ def test_batched_xla_streaming_weight_grad_is_rounded_once_to_the_weight_dtype(w
     assert relative_rms_error < max_error
 
 
+def test_batched_xla_streaming_input_grad_in_float32_skips_the_per_block_rounding():
+    """``dx_f32`` (fork overlay): each vocabulary block's input gradient stays float32 into the sum, so with bf16 inputs
+    only the final cast rounds it."""
+    if jax.default_backend() == "tpu":
+        pytest.skip("batched_xla custom backward helper is covered by CPU/GPU precision paths")
+
+    batch, hidden, vocab = 64, 32, 1000
+    kx, kw, kl, kg = jax.random.split(jax.random.PRNGKey(48), 4)
+    x = jax.random.normal(kx, (batch, hidden), jnp.float32).astype(jnp.bfloat16)
+    w = (0.2 * jax.random.normal(kw, (hidden, vocab), jnp.float32)).astype(jnp.bfloat16)
+    labels = jax.random.randint(kl, (batch,), 0, vocab)
+    g_loss = jax.random.uniform(kg, (batch,), jnp.float32)
+    g_lse = 0.1 * g_loss
+    w_f32 = w.astype(jnp.float32)
+    logits = jnp.dot(x.astype(jnp.float32), w_f32, precision="highest")
+    lse = jax.nn.logsumexp(logits, axis=-1)
+
+    def grad_x(dx_f32: bool) -> np.ndarray:
+        out, _ = batched_xla._backward_streaming_from_lse(
+            x, labels, w, lse, g_loss, g_lse, v_block_size=128, logit_soft_cap=None, precision=None, dx_f32=dx_f32
+        )
+        assert out.dtype == jnp.bfloat16
+        return np.asarray(out.astype(jnp.float32))
+
+    # float32 reference for the kernel's arithmetic: the softmax gradient rounded to bf16 for the GEMM.
+    dlogits = jax.nn.softmax(logits, axis=-1) * (g_loss + g_lse)[:, None]
+    dlogits = (dlogits - jax.nn.one_hot(labels, vocab) * g_loss[:, None]).astype(jnp.bfloat16).astype(jnp.float32)
+    expected = np.asarray(jnp.dot(dlogits, w_f32.T, precision="highest"))
+    # Rounded once, at the end: the reference rounded to bf16, up to float32 summation order. (XLA's CPU pipeline
+    # also drops the per-block bf16 rounding of the default path, so CPU cannot tell the two apart.)
+    rounded = np.asarray(jnp.asarray(expected).astype(jnp.bfloat16).astype(jnp.float32))
+    np.testing.assert_allclose(grad_x(True), rounded, rtol=2**-7, atol=1e-6)
+    np.testing.assert_allclose(grad_x(False), rounded, rtol=2**-6, atol=1e-5)
+
+
+def test_batched_xla_ce_dx_f32_switch_reaches_the_streaming_backward(monkeypatch: pytest.MonkeyPatch):
+    """``MARIN_CE_DX_F32_ACC=1`` makes the custom backward's input-gradient GEMMs write float32."""
+    x = jnp.ones((8, 16), jnp.bfloat16)
+    w = jnp.ones((16, 256), jnp.bfloat16)
+    residuals = batched_xla._CustomBackwardResidual(
+        x=x,
+        labels=jnp.zeros((8,), jnp.int32),
+        w=w,
+        lse=jnp.zeros((8,), jnp.float32),
+        full_vocab_b_block=None,
+        backward_v_block=128,
+    )
+    cotangent = (jnp.ones((8,), jnp.float32), jnp.zeros((8,), jnp.float32))
+
+    def jaxpr() -> str:
+        bwd = batched_xla._linear_softmax_cross_entropy_loss_batched_xla_with_custom_backward_bwd
+        return str(jax.make_jaxpr(lambda ct: bwd(None, jnp.float32, None, None, residuals, ct))(cotangent))
+
+    monkeypatch.delenv(batched_xla.CE_DX_F32_ACC_ENV, raising=False)
+    off = jaxpr()
+    monkeypatch.setenv(batched_xla.CE_DX_F32_ACC_ENV, "1")
+    on = jaxpr()
+    # One more float32-output dot_general: the input-gradient GEMM of the scanned vocabulary block.
+    assert on.count("preferred_element_type=float32") == off.count("preferred_element_type=float32") + 1
+    monkeypatch.setenv(batched_xla.CE_DX_F32_ACC_ENV, "true")
+    with pytest.raises(ValueError):
+        jaxpr()
+
+
 def test_batched_xla_h100_full_vocab_policy_selects_b_tiled_path(monkeypatch: pytest.MonkeyPatch):
     x = jax.ShapeDtypeStruct((8192, 16), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((16, 65536), jnp.bfloat16)
