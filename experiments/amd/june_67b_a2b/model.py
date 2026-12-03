@@ -23,7 +23,9 @@ Same architecture, parameters and checkpoint layout as ``experiments/june_tpu_67
   (``LayerRouting.expert_acc``);
 - fork overlay: ``MARIN_SHARED_UNDER_DISPATCH`` can move the shared expert's gate/up GEMMs under the MoE's dispatch
   ``all_to_all`` (``SharedUnderDispatch``);
-- fork overlay: ``MARIN_REMAT_SAVE_SHARED=1`` also saves those two GEMMs' outputs (``remat_save_names``).
+- fork overlay: ``MARIN_REMAT_SAVE_SHARED=1`` also saves those two GEMMs' outputs (``remat_save_names``);
+- fork overlay: ``MARIN_LEGACY_LOGISTIC=1`` lowers ``logistic`` (sigmoid, SiLU) on ROCm as JAX did before 4905dd009162
+  (``legacy_logistic``).
 
 ``Transformer.init`` raises for config values this copy does not implement.
 """
@@ -81,6 +83,7 @@ from experiments.amd.june_67b_a2b.kernels.gated_norm import (
     pallas_gated_norm_supported,
 )
 from experiments.amd.june_67b_a2b.kernels.qk_norm_rope import pallas_qk_norm_rope_supported, qk_norm_rope, rope_tables
+from experiments.amd.june_67b_a2b.legacy_logistic import install as install_legacy_logistic
 from experiments.amd.june_67b_a2b.parallel import (
     LayerRouting,
     apply_gathers,
@@ -100,6 +103,9 @@ from experiments.june_tpu_67b_a2b.moe.model import (
     _init_weight,
     _long_layer_schedule,
 )
+
+# Fork overlay: MARIN_LEGACY_LOGISTIC=1 lowers logistic on ROCm as before JAX 4905dd009162 (read when lowering).
+install_legacy_logistic()
 
 # The only MoE backend this copy runs; June's None (the backend default) means it too.
 MOE_IMPLEMENTATION = "ring_filtered"
