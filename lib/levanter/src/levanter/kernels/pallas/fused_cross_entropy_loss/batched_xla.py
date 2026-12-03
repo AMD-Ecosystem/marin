@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from typing import NamedTuple, Optional
 
@@ -14,6 +15,17 @@ from jaxtyping import Array, Float, Int
 from .config import BlockSizes, max_weight_tile_bytes_for_device
 from .reference import linear_softmax_cross_entropy_loss_reference
 from .xla import linear_softmax_cross_entropy_loss_xla
+
+# Fork overlay: the streaming backward's input-gradient GEMMs write float32 (see _streaming_block_grads).
+CE_DX_F32_ACC_ENV = "MARIN_CE_DX_F32_ACC"
+
+
+def _ce_dx_f32_acc() -> bool:
+    """``MARIN_CE_DX_F32_ACC`` (unset or empty: off), read when the backward is traced."""
+    flag = os.environ.get(CE_DX_F32_ACC_ENV) or "0"
+    if flag not in ("0", "1"):
+        raise ValueError(f"{CE_DX_F32_ACC_ENV} must be 0 or 1, got {flag!r}")
+    return flag == "1"
 
 
 # Compile-time safety cap observed to avoid pathological GB10 H-tiling compile behavior.
@@ -644,12 +656,15 @@ def _streaming_block_grads(
     *,
     logit_soft_cap: Optional[float],
     precision: jax.lax.PrecisionLike,
+    dx_f32: bool = False,
 ) -> tuple[Float[Array, "B H"], Float[Array, "H Vb"]]:
     """One vocabulary block's input- and weight-gradient terms; a partial block is masked from ``v_valid`` on.
 
-    The input-gradient term is float32. The weight-gradient GEMM accumulates in float32 and returns the wider of the
-    activation and weight dtypes, so a bf16 weight's block is rounded once, in the GEMM, and a float32 weight's is not
-    rounded at all."""
+    The input-gradient term is float32: the GEMM's output in the activations' dtype converted, or with ``dx_f32``
+    (fork overlay) the GEMM's own float32 output, so the caller's float32 add of it can become the GEMM's accumulate
+    (XLA's GEMM bias fusion, beta=1) and a bf16 block is not rounded. The weight-gradient GEMM accumulates in float32
+    and returns the wider of the activation and weight dtypes, so a bf16 weight's block is rounded once, in the GEMM,
+    and a float32 weight's is not rounded at all."""
     v_block_size = w_block.shape[1]
     logits_raw = jax.lax.dot_general(
         x,
@@ -681,6 +696,7 @@ def _streaming_block_grads(
         w_block,
         (((1,), (1,)), ((), ())),
         precision=precision,
+        preferred_element_type=jnp.float32 if dx_f32 else None,
     ).astype(jnp.float32)
     grad_w_block = jax.lax.dot_general(
         x,
@@ -692,7 +708,7 @@ def _streaming_block_grads(
     return grad_x_block, grad_w_block
 
 
-@partial(jax.jit, static_argnames=["v_block_size", "logit_soft_cap", "precision"])
+@partial(jax.jit, static_argnames=["v_block_size", "logit_soft_cap", "precision", "dx_f32"])
 def _backward_streaming_from_lse(
     x: Float[Array, "B H"],
     labels: Int[Array, "B"],
@@ -704,8 +720,9 @@ def _backward_streaming_from_lse(
     v_block_size: int,
     logit_soft_cap: Optional[float],
     precision: jax.lax.PrecisionLike,
+    dx_f32: bool = False,
 ) -> tuple[Float[Array, "B H"], Float[Array, "H V"]]:
-    """Streaming backward pass over vocab blocks using saved LSE.
+    """Streaming backward pass over vocab blocks using saved LSE; ``dx_f32`` as in ``_streaming_block_grads``.
 
     Each block's weight gradient comes from a GEMM that accumulates in float32 and writes ``w``'s dtype (rounding
     once), and goes into the ``[H, V]`` result in place. Only a partial last block is padded."""
@@ -723,6 +740,7 @@ def _backward_streaming_from_lse(
         g_loss_f32 + g_lse.astype(jnp.float32),
         logit_soft_cap=logit_soft_cap,
         precision=precision,
+        dx_f32=dx_f32,
     )
 
     def accumulate(carry, w_block, v_start, v_valid):
@@ -834,6 +852,7 @@ def _linear_softmax_cross_entropy_loss_batched_xla_with_custom_backward_bwd(
             v_block_size=residuals.backward_v_block,
             logit_soft_cap=logit_soft_cap,
             precision=precision,
+            dx_f32=_ce_dx_f32_acc(),
         )
 
     return grad_x, None, grad_w
