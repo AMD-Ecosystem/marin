@@ -164,11 +164,13 @@ def test_ring_filtered_flydsl_expert_kernels_match_its_own_path_bitwise(monkeypa
 
 @pytest.mark.timeout(120)
 @pytest.mark.multidevice
+@pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("mode", ["init", "accum", "final"])
-def test_ring_filtered_folds_expert_gradients_into_the_accumulator(monkeypatch, mode):
+def test_ring_filtered_folds_expert_gradients_into_the_accumulator(monkeypatch, mode, fused):
     """The expert weight gradients go into one layer of the float32 sums: "init" writes them there, "accum" adds them
     to the running sums, "final" hands each weight its running sum plus its gradient. Other layers are untouched, and
-    the token and routing-weight gradients are those without the accumulator."""
+    the token and routing-weight gradients are those without the accumulator. ``fused`` (fork overlay): the gate and up
+    sums are one ``w_gate_up`` array, as for a fused expert weight, with the same values side by side."""
     layer = 1
     with use_test_devices(SHARDS) as devices:
         mesh = _mesh(devices)
@@ -191,7 +193,11 @@ def test_ring_filtered_folds_expert_gradients_into_the_accumulator(monkeypatch, 
             return jnp.sum(out.astype(jnp.float32) * cotangent.astype(jnp.float32)), acc.without_layer()
 
         def with_sums(*args):
-            acc = ExpertGradAccumulator(*sums, mode=mode)
+            if fused:
+                w_gate_up = jnp.concatenate(sums[:2], axis=-1)
+                acc = ExpertGradAccumulator(None, None, sums[2], mode=mode, w_gate_up=w_gate_up)
+            else:
+                acc = ExpertGradAccumulator(*sums, mode=mode)
             if mode == "final":
                 return (*jax.grad(lambda *a: loss_into(*a, acc)[0], argnums=(0, 1, 2, 3))(*args), None)
             (_, _), vjp = jax.vjp(lambda *a: loss_into(*a), *args, acc)
@@ -214,7 +220,11 @@ def test_ring_filtered_folds_expert_gradients_into_the_accumulator(monkeypatch, 
             np.testing.assert_array_equal(_bits(got), _bits(want))
         return
     assert not np.any(np.asarray(d_w_up_gate)) and not np.any(np.asarray(d_w_down))
-    for s, g, got in zip(sums, gradients, (acc_ct.w_gate, acc_ct.w_up, acc_ct.w_down), strict=True):
+    got_sums = (acc_ct.w_gate, acc_ct.w_up, acc_ct.w_down)
+    if fused:
+        assert acc_ct.w_gate is None and acc_ct.w_up is None
+        got_sums = (*np.split(np.asarray(acc_ct.w_gate_up), 2, axis=-1), acc_ct.w_down)
+    for s, g, got in zip(sums, gradients, got_sums, strict=True):
         want = np.asarray(s).copy()
         base = 0.0 if mode == "init" else want[layer, 0]
         want[layer, 0] = base + g.astype(np.float32)

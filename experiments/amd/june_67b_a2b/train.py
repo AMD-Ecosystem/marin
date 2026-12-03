@@ -440,24 +440,50 @@ def _grads_into_sums(fn, primals: tuple, sums, expert_sums: tuple | None = None,
     them): seeding the cotangents of ``sums_out`` and ``acc_out`` with the sums starts the backward from them. Returns
     ``(loss, aux, gradients of primals, new sums, new expert sums or None)``; the summed weights' own gradients are
     zero."""
-    acc = None if expert_sums is None else ExpertGradAccumulator(*expert_sums, mode=mode)
+    acc = None if expert_sums is None else _expert_accumulator(expert_sums, mode)
     (loss, _), vjp_fn, aux = jax.vjp(fn, *primals, sums, acc, has_aux=True)
     *grads, sums, acc_ct = vjp_fn((jnp.ones_like(loss), (sums, acc)))
-    new_expert = None if acc_ct is None else (acc_ct.w_gate, acc_ct.w_up, acc_ct.w_down)
+    new_expert = None if acc_ct is None else tuple(getattr(acc_ct, name) for name in _names_of(expert_sums))
     return loss, aux, tuple(grads), sums, new_expert
 
 
 _EXPERT_WEIGHTS = ("w_gate", "w_up", "w_down")
+# With MARIN_W13_PARAM=1 (model.w13_param) the gate and up weights are one leaf.
+_FUSED_EXPERT_WEIGHTS = ("w_gate_up", "w_down")
+
+
+def _expert_weight_names(tree) -> tuple[str, ...]:
+    """The stacked expert weight fields ``tree``'s ``MoEExpertMlp`` holds: split or fused gate/up."""
+    expert_mlp = tree.stacked_blocks.stacked.mlp.expert_mlp
+    return _EXPERT_WEIGHTS if expert_mlp.w_gate_up is None else _FUSED_EXPERT_WEIGHTS
 
 
 def _expert_leaves(tree) -> tuple:
     expert_mlp = tree.stacked_blocks.stacked.mlp.expert_mlp
-    return tuple(getattr(expert_mlp, name) for name in _EXPERT_WEIGHTS)
+    return tuple(getattr(expert_mlp, name) for name in _expert_weight_names(tree))
+
+
+def _names_of(expert_sums: tuple) -> tuple[str, ...]:
+    """The field names of ``_expert_leaves`` values: three for split gate/up, two for fused."""
+    return _EXPERT_WEIGHTS if len(expert_sums) == len(_EXPERT_WEIGHTS) else _FUSED_EXPERT_WEIGHTS
+
+
+def _expert_accumulator(expert_sums: tuple, mode: str) -> ExpertGradAccumulator:
+    fields = {"w_gate": None, "w_up": None, **dict(zip(_names_of(expert_sums), expert_sums, strict=True))}
+    return ExpertGradAccumulator(**fields, mode=mode)
 
 
 def _with_expert(tree, values):
-    """``tree`` with its stacked expert weight entries replaced by ``values``."""
-    return eqx.tree_at(_expert_leaves, tree, tuple(values), is_leaf=lambda x: x is None)
+    """``tree`` with its stacked expert weight entries replaced by ``values`` (``_expert_leaves`` order)."""
+    names = _expert_weight_names(tree)
+    if len(values) != len(names):
+        raise ValueError(f"expected {len(names)} expert weight entries {names}, got {len(values)}")
+    return eqx.tree_at(
+        lambda t: tuple(getattr(t.stacked_blocks.stacked.mlp.expert_mlp, name) for name in names),
+        tree,
+        tuple(values),
+        is_leaf=lambda x: x is None,
+    )
 
 
 def _in_kernel_expert_sums() -> bool:
@@ -596,7 +622,7 @@ def _microbatched_loss_and_grads(
     # kernels (LayerRouting.expert_acc) rather than through _grad_into_sum.
     local = summed_in_scan(params)
     in_kernel = _in_kernel_expert_sums()
-    summed = _with_expert(local, (False,) * len(_EXPERT_WEIGHTS)) if in_kernel else local
+    summed = _with_expert(local, (False,) * len(_expert_weight_names(local))) if in_kernel else local
 
     def expert_sums(tree):
         return _expert_leaves(tree) if in_kernel else None
@@ -714,10 +740,11 @@ def _microbatched_loss_and_grads(
     last_acc = None
     if in_kernel:
         stacked_per_layer = jax.tree.leaves(per_layer.stacked_blocks.stacked)
-        if not all(_expert_leaves(per_layer)) or sum(stacked_per_layer) != len(_EXPERT_WEIGHTS):
+        expert_per_layer = _expert_leaves(per_layer)
+        if not all(expert_per_layer) or sum(stacked_per_layer) != len(expert_per_layer):
             raise ValueError("in-kernel expert gradient sums need exactly the expert weights reduced per layer")
         # The kernels read the sums, which the offsets hold too, and add them themselves ("final").
-        last_acc = ExpertGradAccumulator(*_expert_leaves(grad_sum), mode="final")
+        last_acc = _expert_accumulator(_expert_leaves(grad_sum), "final")
 
     def sink(p, target, pl):
         # A zero in the gradient's sharding, for an expert weight whose gradient shards more than the weight.
@@ -757,6 +784,9 @@ def _microbatched_loss_and_grads(
     router_metrics = _combine_microbatch_router_metrics(stacked_router_metrics, token_shares)
 
     def finalize(acc, g, p, target, pl, total):
+        if p is None:
+            # An empty field, e.g. the split gate/up weights' when they are one leaf (MARIN_W13_PARAM).
+            return None
         if pl:
             # Already reduced in the backward, with the sum added, into the sharding of ``target``.
             return reshard(g, jax.typeof(target).sharding)
