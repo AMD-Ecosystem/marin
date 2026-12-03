@@ -21,8 +21,10 @@ import logging
 import math
 import os
 import shutil
+import socket
 import tempfile
 import threading
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
@@ -34,6 +36,7 @@ from levanter.utils.byte_budget import HostByteBudget
 logger = logging.getLogger(__name__)
 
 _SPILL_DIRECTORY_PREFIX = "levanter-checkpoint-"
+_ABANDONED_SPILL_IDLE = 600.0
 
 
 HostData = np.ndarray | jax.Array
@@ -183,11 +186,42 @@ class HostMemoryTier:
         pass
 
 
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _remove_abandoned_spill_directories(root: str) -> None:
+    """Remove the spill directories that processes on this host left in ``root`` when they died mid-save.
+
+    A directory counts as abandoned once its owner's pid is gone and it has been idle for
+    ``_ABANDONED_SPILL_IDLE``: containers sharing a hostname may not see each other's pids, but a
+    live save keeps touching its directory as it creates and drains files.
+    """
+    owner_prefix = f"{_SPILL_DIRECTORY_PREFIX}{socket.gethostname()}-"
+    for entry in os.scandir(root):
+        if not entry.name.startswith(owner_prefix) or not entry.is_dir(follow_symlinks=False):
+            continue
+        pid = entry.name[len(owner_prefix) :].split("-", 1)[0]
+        if not pid.isdigit() or _process_alive(int(pid)):
+            continue
+        if time.time() - entry.stat(follow_symlinks=False).st_mtime < _ABANDONED_SPILL_IDLE:
+            continue
+        logger.info("Removing checkpoint spill directory %s abandoned by process %s", entry.path, pid)
+        shutil.rmtree(entry.path, ignore_errors=True)
+
+
 class LocalDiskTier:
     """Writes snapshots to a fresh directory under ``root``, such as an NVMe scratch disk.
 
     The directory is created on construction and removed by ``close``. Its capacity is the free
-    space on that filesystem when the save asks.
+    space on that filesystem when the save asks. Construction first removes directories that dead
+    processes on this host abandoned there, so saves interrupted by a kill do not fill the disk.
     """
 
     holds_host_memory = False
@@ -196,7 +230,9 @@ class LocalDiskTier:
         if "://" in root:
             raise ValueError(f"local disk tier needs a local directory, got {root}")
         os.makedirs(root, exist_ok=True)
-        self.directory = tempfile.mkdtemp(prefix=_SPILL_DIRECTORY_PREFIX, dir=root)
+        _remove_abandoned_spill_directories(root)
+        owner = f"{_SPILL_DIRECTORY_PREFIX}{socket.gethostname()}-{os.getpid()}-"
+        self.directory = tempfile.mkdtemp(prefix=owner, dir=root)
         self.name = f"local disk {self.directory}"
 
     def capacity_bytes(self) -> int:

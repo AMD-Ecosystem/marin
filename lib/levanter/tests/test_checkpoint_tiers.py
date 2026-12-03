@@ -3,6 +3,10 @@
 
 import gc
 import math
+import os
+import subprocess
+import sys
+import time
 
 import jax
 import jax.numpy as jnp
@@ -121,3 +125,38 @@ def test_a_failed_stage_wakes_every_waiting_drain(tmp_path):
     with pytest.raises(OSError, match="device lost"):
         snapshots[1].take()
     tiers[1].close()
+
+
+def _spill_directory_of_a_killed_save(root) -> str:
+    script = (
+        "import os, sys\n"
+        "from levanter.checkpoint_tiers import LocalDiskTier\n"
+        "tier = LocalDiskTier(sys.argv[1])\n"
+        "open(os.path.join(tier.directory, '0.bin'), 'wb').write(b'partial')\n"
+        "print(tier.directory, flush=True)\n"
+        "os._exit(9)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script, str(root)], capture_output=True, text=True)
+    assert result.returncode == 9, result.stderr
+    return result.stdout.strip()
+
+
+def _age(directory: str) -> None:
+    long_ago = time.time() - 3600
+    os.utime(directory, (long_ago, long_ago))
+
+
+def test_a_new_disk_tier_removes_only_idle_spill_directories_of_dead_processes(tmp_path):
+    abandoned = _spill_directory_of_a_killed_save(tmp_path)
+    recently_abandoned = _spill_directory_of_a_killed_save(tmp_path)
+    live = LocalDiskTier(str(tmp_path))
+    _age(abandoned)
+    _age(live.directory)
+
+    fresh = LocalDiskTier(str(tmp_path))
+
+    assert not os.path.exists(abandoned)
+    assert os.path.isdir(recently_abandoned)
+    assert os.path.isdir(live.directory)
+    live.close()
+    fresh.close()
