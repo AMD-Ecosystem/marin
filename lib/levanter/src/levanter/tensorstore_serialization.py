@@ -12,10 +12,8 @@ import logging
 import math
 import os
 import pathlib
-import shutil
 import socket
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -47,6 +45,14 @@ from rigging.filesystem.storage_path import StoragePath, prefix_join
 
 from levanter._debug_logging import flush_debug_output
 from levanter.checkpoint_manifest import CheckpointArray, build_manifest, read_manifest, write_manifest
+from levanter.checkpoint_tiers import (
+    HostMemoryTier,
+    LocalDiskTier,
+    Snapshot,
+    SnapshotTier,
+    assign_tiers,
+    snapshot_into_tiers,
+)
 from levanter.utils import jax_utils
 from levanter.utils.byte_budget import HostByteBudget
 
@@ -220,6 +226,25 @@ async def _transfer_shard_to_pageable_host(shard, local_slice: tuple[int, int, i
     return np.array(data, copy=True)
 
 
+async def _offload_shard_to_host(shard, local_slice: tuple[int, int, int] | None = None) -> np.ndarray | jax.Array:
+    """Start copying a shard into host memory and return that copy, possibly before it lands.
+
+    On GPU the copy is one DMA into pinned host memory, which runs at PCIe bandwidth instead of
+    the pageable path's host-side copy, and the drain later reads that buffer in place. Elsewhere,
+    and for state already in host memory, it is the pageable snapshot.
+    """
+    if (
+        shard.data.device.platform != _GPU_PLATFORM
+        or getattr(shard.data.sharding, "memory_kind", None) == _HOST_MEMORY_KIND
+    ):
+        return await _transfer_shard_to_pageable_host(shard, local_slice)
+    data = shard.data if local_slice is None else _slice_shard_on_device(shard.data, *local_slice)
+    pinned = jax.device_put(data, SingleDeviceSharding(data.device, memory_kind=_HOST_MEMORY_KIND))
+    # Let the other shards enqueue their DMAs before anything waits on this one.
+    await asyncio.sleep(0)
+    return pinned
+
+
 @dataclass(frozen=True)
 class TensorStoreWriteConfig:
     """How a checkpoint save divides work across the processes that hold the state."""
@@ -236,7 +261,9 @@ class TensorStoreWriteConfig:
     max_staged_host_bytes: int = _DEFAULT_STAGED_CHUNKS * max_chunk_bytes
     """Host memory this process may hold in staged snapshots at once.
 
-    A save whose share fits returns while the commits drain. A larger save rolls through.
+    A save whose share fits returns once the share is in host memory (on GPU, once its DMA into
+    pinned host memory lands) and drains to the checkpoint in the background. A larger save rolls
+    through, unless ``local_spill_path`` takes the overflow.
     Under ``lockfile`` locking, a share that does not fit is one OCDBT manifest commit per wave
     of this budget. A share that fits commits each chunk as it is staged.
     """
@@ -259,15 +286,16 @@ class TensorStoreWriteConfig:
     """
 
     local_spill_path: str | None = None
-    """Node-local directory, such as an NVMe scratch disk, that a save first writes this process's share to.
+    """Node-local directory, such as an NVMe scratch disk, for the part of a share host memory cannot hold.
 
-    The save then returns once the share is on local disk, rather than once all but
-    ``max_staged_host_bytes`` of it is in the checkpoint, so training stalls for the local disk's
-    bandwidth instead of the checkpoint store's. The share drains to the checkpoint in the
-    background through ``max_staged_host_bytes`` of host memory, and the checkpoint is complete only
-    after every process has drained. The directory needs free space for this process's share. A
-    process that dies mid-save leaves that save's files behind. A share that fits within
-    ``max_staged_host_bytes`` skips the disk, since staging it already frees the device.
+    A share larger than ``max_staged_host_bytes`` keeps that much in host memory and writes the rest
+    to a fresh directory here, so the save returns once the share is off the device and training
+    stalls for the device-to-host copy plus the local disk's write time instead of the checkpoint
+    store's. Each tier then drains to the checkpoint in the background, the local disk first, and the
+    checkpoint is complete only after every process has drained. Host memory peaks at about twice
+    ``max_staged_host_bytes`` while the drain overlaps the save. The directory needs free space for
+    the overflow, or the save raises. A process that dies mid-save leaves that save's files behind.
+    A share that fits within ``max_staged_host_bytes`` skips the disk.
     """
 
     def __post_init__(self) -> None:
@@ -1187,6 +1215,9 @@ class _CheckpointWrite:
     num_bytes: int
     region: _ShardWrite | None
     stage: Callable
+    """Returns a detached NumPy snapshot of the write."""
+    offload: Callable
+    """Returns a detached host copy as fast as the platform allows. It may still be in flight."""
 
 
 def _checkpoint_writes(
@@ -1218,6 +1249,7 @@ def _checkpoint_writes(
                     num_bytes=_estimate_array_nbytes(array),
                     region=None,
                     stage=stage_host(),
+                    offload=stage_host(),
                 )
             )
             continue
@@ -1233,6 +1265,12 @@ def _checkpoint_writes(
 
                 return stage
 
+            def offload_shard(shard=shard, region=region):
+                async def offload():
+                    return await _offload_shard_to_host(shard, region.local_slice)
+
+                return offload
+
             jobs.append(
                 _CheckpointWrite(
                     path=path,
@@ -1240,6 +1278,7 @@ def _checkpoint_writes(
                     num_bytes=_estimate_array_nbytes(shard.data) // plan.write_replicas,
                     region=region,
                     stage=stage_shard(),
+                    offload=offload_shard(),
                 )
             )
     return jobs
@@ -1487,87 +1526,34 @@ def _write_in_manifest_waves(
     return gate, [] if waves is None else waves.commits
 
 
-class _SpilledFile:
-    """One write's snapshot on local disk. The drain reads it once the spill has written it."""
-
-    def __init__(self, path: str):
-        self.path = path
-        self.shape: tuple[int, ...] = ()
-        self.dtype: np.dtype | None = None
-        self.failure: BaseException | None = None
-        self._written = threading.Event()
-
-    def write(self, data: np.ndarray) -> None:
-        data = np.ascontiguousarray(data)
-        data.tofile(self.path)
-        self.shape, self.dtype = data.shape, data.dtype
-        self._written.set()
-
-    def fail(self, error: BaseException) -> None:
-        if not self._written.is_set():
-            self.failure = error
-            self._written.set()
-
-    def read(self) -> np.ndarray:
-        self._written.wait()
-        if self.failure is not None:
-            raise self.failure
-        return np.fromfile(self.path, dtype=self.dtype).reshape(self.shape)
-
-
-def _read_spilled_file(spilled: _SpilledFile) -> Callable:
+def _take_snapshot(snapshot: Snapshot) -> Callable:
     async def stage():
-        return await asyncio.to_thread(spilled.read)
+        return await asyncio.to_thread(snapshot.take)
 
     return stage
 
 
-def _spill_to_local_disk(
-    jobs: Sequence[_CheckpointWrite], spilled: Sequence[_SpilledFile], max_staged_host_bytes: int
-):
-    """Stage every write into its file, freeing host memory as each file is written.
+def _drain_tiers_in_background(
+    write: Callable[[Sequence[_CheckpointWrite]], list[ts.Future]],
+    batches: Sequence[tuple[SnapshotTier, Sequence[_CheckpointWrite]]],
+) -> ts.Future:
+    """Write each tier's snapshots to the checkpoint on a thread, in order, then close the tier.
 
-    Returns:
-        The peak host bytes staged while spilling.
-    """
-    gate = HostByteBudget(max_staged_host_bytes)
-
-    async def spill(job: _CheckpointWrite, file: _SpilledFile) -> None:
-        async with gate.reserve(job.num_bytes):
-            data = await job.stage()
-            await asyncio.to_thread(file.write, data)
-
-    async def spill_all() -> None:
-        await asyncio.gather(*(spill(job, file) for job, file in zip(jobs, spilled)))
-
-    try:
-        asyncio.run(spill_all())
-    except BaseException as error:
-        for file in spilled:
-            file.fail(error)
-        raise
-    return gate.peak_bytes
-
-
-def _drain_in_background(write: Callable[[], list[ts.Future]], spill_dir: str) -> ts.Future:
-    """Run ``write`` on a thread and return a future for all of its commits.
-
-    The spilled files are removed before the future settles, so the next save, which waits on it,
-    starts with the local disk free.
+    Returns a future for all of the commits. Every tier is closed before it settles, so the next
+    save, which waits on it, starts with the local disk free. A failed tier skips the rest.
     """
     promise, drained = ts.Promise.new()
 
     def run() -> None:
         error: BaseException | None = None
-        try:
-            for commit in write():
-                error = error or _future_error(commit)
-        except BaseException as write_error:
-            error = write_error
-        try:
-            shutil.rmtree(spill_dir)
-        except OSError:
-            logger.exception("Could not remove checkpoint spill directory %s", spill_dir)
+        for tier, jobs in batches:
+            if error is None and jobs:
+                try:
+                    for commit in write(jobs):
+                        error = error or _future_error(commit)
+                except BaseException as write_error:
+                    error = write_error
+            tier.close()
         if error is None:
             promise.set_result(None)
         else:
@@ -1575,6 +1561,62 @@ def _drain_in_background(write: Callable[[], list[ts.Future]], spill_dir: str) -
 
     threading.Thread(target=run, name="levanter-checkpoint-drain", daemon=True).start()
     return drained
+
+
+def _snapshot_tiers(config: TensorStoreWriteConfig, share_bytes: int) -> list[SnapshotTier] | None:
+    """The tiers that can hold this share until it drains, or None when it must write through.
+
+    Host memory holds up to ``max_staged_host_bytes``. A local disk tier, when configured, takes the
+    overflow. Without one, a share larger than host memory rolls through the budget into the store.
+    """
+    if share_bytes <= config.max_staged_host_bytes:
+        return [HostMemoryTier(config.max_staged_host_bytes)]
+    if config.local_spill_path is None:
+        return None
+    return [HostMemoryTier(config.max_staged_host_bytes), LocalDiskTier(config.local_spill_path)]
+
+
+def _snapshot_through_tiers(
+    jobs: Sequence[_CheckpointWrite],
+    tiers: Sequence[SnapshotTier],
+    config: TensorStoreWriteConfig,
+    write: Callable[[Sequence[_CheckpointWrite]], list[ts.Future]],
+) -> tuple[int, list[ts.Future]]:
+    """Park the share in ``tiers``, return once it is off the device, and drain it in the background.
+
+    Returns:
+        The peak host bytes held, and the one future that settles when every tier has drained.
+    """
+    sizes = [job.num_bytes for job in jobs]
+    try:
+        assignment = assign_tiers(sizes, [tier.capacity_bytes() for tier in tiers])
+    except BaseException:
+        for tier in tiers:
+            tier.close()
+        raise
+    snapshots = [tiers[tier].snapshot(index) for index, tier in enumerate(assignment)]
+    drain_jobs = [replace(job, stage=_take_snapshot(snapshot)) for job, snapshot in zip(jobs, snapshots)]
+    # The deepest tier fills first, so draining it first overlaps the drain with the rest of the save.
+    batches = [
+        (tier, [job for job, assigned in zip(drain_jobs, assignment) if assigned == tier_index])
+        for tier_index, tier in reversed(list(enumerate(tiers)))
+    ]
+    drained = _drain_tiers_in_background(write, batches)
+    started = time.perf_counter()
+    try:
+        staged_host_bytes = snapshot_into_tiers(
+            [job.offload for job in jobs], sizes, snapshots, assignment, tiers, config.max_staged_host_bytes
+        )
+    except BaseException:
+        # Every snapshot not yet put now fails, so the drain ends promptly and closes the tiers.
+        _future_error(drained)
+        raise
+    placed = ", ".join(
+        f"{_format_gib(sum(size for size, assigned in zip(sizes, assignment) if assigned == tier_index))} in {tier.name}"
+        for tier_index, tier in enumerate(tiers)
+    )
+    logger.info("Checkpoint snapshot placed %s in %.1fs", placed, time.perf_counter() - started)
+    return staged_host_bytes, [drained]
 
 
 def _log_staged_writes(gate: HostByteBudget, config: TensorStoreWriteConfig, num_writes: int, num_commits: int):
@@ -1620,8 +1662,8 @@ def _serialize_arrays(
         context = _tensorstore_write_context(config, file_io_locking)
         jobs = _checkpoint_writes(arrays, tspecs, plans)
         # Each process chooses from its own share.
-        share_exceeds_budget = sum(job.num_bytes for job in jobs) > config.max_staged_host_bytes
-        use_waves = file_io_locking == "lockfile" and share_exceeds_budget
+        share_bytes = sum(job.num_bytes for job in jobs)
+        use_waves = file_io_locking == "lockfile" and share_bytes > config.max_staged_host_bytes
         # Concurrent transactions that both create an array's metadata fail with ALREADY_EXISTS,
         # and per-chunk commits replace the manifest while another process may be opening it.
         published_metadata = file_io_locking == "lockfile" and jax.process_count() > 1 and bool(tspecs)
@@ -1646,31 +1688,14 @@ def _serialize_arrays(
             _log_staged_writes(gate, config, len(jobs), len(commits))
             return gate, commits
 
-        # A share that fits the budget is already off the device once staged, so the disk adds a copy.
-        if config.local_spill_path is None or not share_exceeds_budget:
+        tiers = _snapshot_tiers(config, share_bytes)
+        if tiers is None:
             gate, commit_futures = write(jobs)
             staged_host_bytes = gate.peak_bytes
         else:
-            os.makedirs(config.local_spill_path, exist_ok=True)
-            spill_dir = tempfile.mkdtemp(prefix="levanter-checkpoint-", dir=config.local_spill_path)
-            spilled = [_SpilledFile(os.path.join(spill_dir, f"{index}.bin")) for index in range(len(jobs))]
-            drain_jobs = [replace(job, stage=_read_spilled_file(file)) for job, file in zip(jobs, spilled)]
-            # The drain commits each file as soon as it is written, so it overlaps the spill.
-            drained = _drain_in_background(lambda: write(drain_jobs)[1], spill_dir)
-            spill_start = time.perf_counter()
-            try:
-                staged_host_bytes = _spill_to_local_disk(jobs, spilled, config.max_staged_host_bytes)
-            except BaseException:
-                # Every unwritten file now fails, so the drain ends promptly and removes the directory.
-                _future_error(drained)
-                raise
-            logger.info(
-                "Checkpoint spilled %s to %s in %.1fs",
-                _format_gib(sum(job.num_bytes for job in jobs)),
-                spill_dir,
-                time.perf_counter() - spill_start,
+            staged_host_bytes, commit_futures = _snapshot_through_tiers(
+                jobs, tiers, config, lambda batch: write(batch)[1]
             )
-            commit_futures = [drained]
         if writer_lease is not None:
             _release_lease_when_commits_finish(writer_lease, commit_futures)
             handed_off = True

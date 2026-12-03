@@ -188,12 +188,18 @@ publishes a writer lease for its lifetime. Lock files left in the directory are 
 after that lease is gone or stale. Set `checkpointer.write.file_io_locking` to `os`,
 `lockfile`, or `none` to override that default.
 
-Set `checkpointer.write.local_spill_path` to a node-local directory, such as an NVMe scratch
-disk, to shorten the stall of a save larger than `max_staged_host_bytes`. Each process then
-writes its share to that directory, the save returns, and a background drain commits the share
-to the checkpoint. The checkpoint is complete, and its `metadata.json` written, only after every
-process has drained, and the spilled files are deleted as each drain finishes. A share that fits
-in `max_staged_host_bytes` skips the disk.
+A save parks its share in snapshot tiers and returns once the share is off the device, so its
+storage I/O runs behind training. Host memory is the first tier and holds up to
+`max_staged_host_bytes`. On GPU, the copy into it is one DMA into pinned host memory. Set
+`checkpointer.write.local_spill_path` to a node-local directory, such as an NVMe scratch disk,
+to add a second tier for the rest of a larger share. Without it, a share larger than
+`max_staged_host_bytes` rolls through that budget into the checkpoint before the save returns.
+A background drain then commits each tier to the checkpoint, local disk first, reading the
+pinned buffers and spill files in place, and deletes each spill file once it is read. The
+checkpoint is complete, and its `metadata.json` written, only after every process has drained.
+Host memory peaks at about twice `max_staged_host_bytes` while a drain overlaps a save, and the
+spill directory needs free space for the overflow. The next save waits for the previous drain,
+so a save interval shorter than the drain stalls training for the difference.
 
 Resuming resolves the latest checkpoint on process 0 and broadcasts it, so nodes whose cached
 directory listings differ still restore the same step.
@@ -207,7 +213,7 @@ directory listings differ still restore the same step.
 | `checkpointer.write.cache_pool_bytes`      | Soft limit for each TensorStore write cache.                                            | 1 GiB   |
 | `checkpointer.write.data_copy_concurrency` | Maximum CPU concurrency TensorStore uses to copy and encode checkpoint data.           | 16      |
 | `checkpointer.write.file_io_locking`       | File-driver lock while a key commits: `os`, `lockfile`, or `none`. Unset uses the default above. | lock file when several processes save to a local or NFS path |
-| `checkpointer.write.local_spill_path`      | Node-local directory a save first writes this process's share to, then drains to the checkpoint in the background. | unset |
+| `checkpointer.write.local_spill_path`      | Node-local directory for the part of a share that `max_staged_host_bytes` cannot hold. It drains to the checkpoint in the background. | unset |
 
 #### Checkpoint Telemetry
 

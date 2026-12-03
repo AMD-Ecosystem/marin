@@ -574,9 +574,11 @@ def test_a_spilling_lock_file_save_of_a_bare_array_restores(tmp_path):
     np.testing.assert_array_equal(np.asarray(restored), values)
 
 
-@pytest.mark.parametrize("budget", [8, 1024**3], ids=["spills-the-budget", "fits-the-budget"])
+@pytest.mark.parametrize(
+    "budget", [8, 12 * 1024, 1024**3], ids=["spills-everything", "splits-host-and-disk", "fits-the-budget"]
+)
 def test_a_save_through_local_disk_restores_and_frees_the_disk(tmp_path, budget):
-    """The checkpoint drained from the local disk is complete, and the spilled files are gone."""
+    """The checkpoint drained from host memory and the local disk is complete, and the spilled files are gone."""
     local = tmp_path / "local"
     checkpoint = tmp_path / "checkpoint"
     with use_test_mesh():
