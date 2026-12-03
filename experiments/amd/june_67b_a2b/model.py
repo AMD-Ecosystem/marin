@@ -89,6 +89,12 @@ from experiments.amd.june_67b_a2b.kernels.gated_norm import (
 )
 from experiments.amd.june_67b_a2b.kernels.qk_norm_rope import pallas_qk_norm_rope_supported, qk_norm_rope, rope_tables
 from experiments.amd.june_67b_a2b.legacy_logistic import install as install_legacy_logistic
+from experiments.amd.june_67b_a2b.losscheck_logging import (
+    EXPERT_COUNTS_LOCAL_STAT,
+    EXPERT_COUNTS_METRIC,
+    load_imbalance,
+    losscheck_logging,
+)
 from experiments.amd.june_67b_a2b.parallel import (
     LayerRouting,
     apply_gathers,
@@ -502,6 +508,24 @@ def fused_norm_and_gate(
     return _norm_and_gate(x, residual, weight, gated.w_down, gated.w_up, norm.eps, return_h)
 
 
+def _expert_counts_local(selected_experts: jax.Array, token_valid: jax.Array, mesh, *, num_experts: int) -> jax.Array:
+    """The valid tokens' top-k assignments per expert ([T, K] experts, [T] validity) on each batch shard, one row per
+    shard ([shards, E]), in float32: exact while an expert's count stays at or below 2**24, which a layer's tokens
+    bound, and their sum joins the routing statistics' float32 all-reduce."""
+
+    def local(sel: jax.Array, valid: jax.Array) -> jax.Array:
+        weights = jnp.broadcast_to(valid.astype(jnp.float32)[:, None], sel.shape)
+        counts = jnp.zeros((num_experts,), jnp.float32).at[sel.reshape(-1)].add(weights.reshape(-1))
+        return counts[None, :]
+
+    return shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(P(_BATCH_AXES, None), P(_BATCH_AXES)),
+        out_specs=P(_BATCH_AXES, None),
+    )(selected_experts, token_valid)
+
+
 class MoEMLP(eqx.Module):
     """QB-routed MoE with sigmoid combine weights, through ``ring_filtered``, keeping its routing statistics per batch
     shard for one reduction after the layer scan."""
@@ -628,6 +652,11 @@ class MoEMLP(eqx.Module):
         stats["routing_sender_drops_local"] = counts.sender_dropped.astype(drops_dtype)
         stats["routing_receiver_drops_local"] = counts.receiver_dropped.astype(drops_dtype)
         stats["skipped_assignments"] = counts.padding_skipped.astype(jnp.float32)
+        if losscheck_logging():
+            # Fork overlay (MARIN_LOSSCHECK_LOGGING=1): the router's assignments per expert, for the load imbalance.
+            stats[EXPERT_COUNTS_LOCAL_STAT] = _expert_counts_local(
+                selected_experts, valid_sharded, mesh, num_experts=cfg.num_experts
+            )
         routed = reshard(rearrange(routed_flat, "(b s) d -> b s d", b=b, s=s), _batch_spec())
         if shared is not None:
             # DenseMLP's down projection and reshard; the tie above holds back the expert matmuls, not this GEMM.
@@ -831,6 +860,8 @@ class Transformer(eqx.Module):
         }
         if "router_z_loss" in reduced:
             router_metrics["router_z_loss_per_layer"] = reduced["router_z_loss"]
+        if EXPERT_COUNTS_LOCAL_STAT in stacked_stats:
+            router_metrics[EXPERT_COUNTS_METRIC] = jnp.sum(stacked_stats[EXPERT_COUNTS_LOCAL_STAT], axis=1)
         hidden = fused_norm_and_gate(hidden, None, self.final_norm, self.final_gated_norm, return_h=False)
         if carried_acc is not None:
             routing = routing._replace(expert_acc=carried_acc)
@@ -925,4 +956,7 @@ def summarize_loss_metrics(
         metrics["train/router/router_z_loss"] = jnp.mean(router_z_loss)
         for i in range(router_z_loss.shape[0]):
             metrics[f"train/router/layer_{i}/router_z_loss"] = router_z_loss[i]
+    expert_counts = router_metrics.get(EXPERT_COUNTS_METRIC)
+    if expert_counts is not None:
+        metrics.update(load_imbalance(expert_counts))
     return metrics

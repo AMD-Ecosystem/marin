@@ -30,8 +30,8 @@ from levanter.optim.config import AdamConfig
 from levanter.testing.devices import use_test_devices
 from levanter.utils.logging import LoadingTimeTrackerIterator
 
+from experiments.amd.june_67b_a2b import losscheck_logging, train
 from experiments.amd.june_67b_a2b import model as amd
-from experiments.amd.june_67b_a2b import train
 from experiments.amd.june_67b_a2b.parallel import mark_batch_reduced
 from experiments.june_tpu_67b_a2b.checkpointing import restore_grug_state_from_checkpoint
 from experiments.june_tpu_67b_a2b.moe.model import GrugModelConfig
@@ -817,3 +817,192 @@ def test_w13_compute_layout_adds_no_stacked_copies_and_gathers_one_fused_shard(z
         assert fused_gathers - split_gathers == collections.Counter({2 * half: 1}), (split_gathers, fused_gathers)
         assert sum(fused_gathers.values()) == sum(split_gathers.values()) - 1
         assert sum(k * n for k, n in fused_gathers.items()) == sum(k * n for k, n in split_gathers.items())
+
+
+def _losscheck_steps(monkeypatch, *, logging: bool, microbatches: int, zero1: bool, policy, steps: int = 3):
+    """``steps`` Adam steps (a clip that fires on the first steps) with ``MARIN_LOSSCHECK_LOGGING`` off or on: the
+    host states before and after each step, the losses and each step's host metrics."""
+    config = AdamConfig(learning_rate=1e-2, warmup=0.0, max_grad_norm=0.5)
+    optimizer = config.build(10)
+    monkeypatch.setenv(losscheck_logging.LOSSCHECK_LOGGING_ENV, "1" if logging else "0")
+    with jax.set_mesh(_accumulation_mesh()):
+        state = jax.jit(
+            lambda k: train.initial_state(
+                ACCUMULATION_CONFIG, optimizer=optimizer, mp=policy, key=k, ema_beta=None, zero1=zero1
+            )
+        )(jax.random.key(0))
+        step = train._make_train_step(
+            optimizer,
+            policy,
+            z_loss_weight=1e-3,
+            ema_beta=None,
+            microbatches=microbatches,
+            zero1=zero1,
+            losscheck=losscheck_logging.LosscheckLogging.from_optimizer_config(config) if logging else None,
+        )
+        states, losses, metrics = [jax.tree.map(np.asarray, state)], [], []
+        for _ in range(steps):
+            state, step_metrics, _ = step(state, PADDED_BATCH)
+            states.append(jax.tree.map(np.asarray, state))
+            losses.append(float(step_metrics["train/loss"]))
+            fetched = train._fetch_step_metrics(step_metrics, diagnose_numerics=False)
+            metrics.append(
+                {**fetched, MOE_DROPPED_ASSIGNMENTS_METRIC: np.asarray(step_metrics[MOE_DROPPED_ASSIGNMENTS_METRIC])}
+            )
+    return states, losses, metrics, config
+
+
+def _rms(leaves) -> float:
+    leaves = [np.asarray(x, np.float64).ravel() for x in leaves]
+    return float(np.sqrt(sum(np.sum(x * x) for x in leaves) / sum(x.size for x in leaves)))
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    ("microbatches", "zero1", "policy"), [(1, False, POLICY), (2, True, MIXED_POLICY)], ids=["whole", "zero1"]
+)
+def test_losscheck_logging_reports_the_step_without_changing_it(monkeypatch, microbatches, zero1, policy):
+    """Fork overlay: ``MARIN_LOSSCHECK_LOGGING=1`` leaves the losses, parameters and optimizer state of three Adam steps
+    bit for bit as they are without it, and its statistics are those of the step: the pre-clip gradient norm and the
+    clip, Adam's bias-corrected moments as the update used them, the update and the routing counts."""
+    with use_test_devices(4):
+        want_states, want_losses, off_metrics, _ = _losscheck_steps(
+            monkeypatch, logging=False, microbatches=microbatches, zero1=zero1, policy=policy
+        )
+        states, losses, metrics, config = _losscheck_steps(
+            monkeypatch, logging=True, microbatches=microbatches, zero1=zero1, policy=policy
+        )
+    assert not any(key.startswith(losscheck_logging.PREFIX) for key in off_metrics[0])
+    assert losses == want_losses
+    for got, want in zip(states, want_states, strict=True):
+        for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want), strict=True):
+            np.testing.assert_array_equal(a, b, err_msg=jax.tree_util.keystr(path))
+
+    fired = [m[losscheck_logging.CLIP_FIRED_KEY] for m in metrics]
+    assert [bool(f) for f in fired] == [m[losscheck_logging.GRAD_NORM_KEY] >= 0.5 for m in metrics]
+    assert any(bool(f) for f in fired)
+    for t, m in enumerate(metrics, start=1):
+        before, after = states[t - 1], states[t]
+        adam = losscheck_logging._adam_state(after.opt_state)
+        # The "all" group leaves out the router bias, which the QB thresholds set.
+        trained = [
+            not jax.tree_util.keystr(path).endswith(".router_bias")
+            for path, _ in jax.tree_util.tree_leaves_with_path(after.params)
+        ]
+
+        def all_group(tree, trained=trained):
+            return [x for x, keep in zip(jax.tree.leaves(tree), trained, strict=True) if keep]
+
+        mu = [x / (1 - config.beta1**t) for x in all_group(adam.mu)]
+        nu = [x / (1 - config.beta2**t) for x in all_group(adam.nu)]
+        ratios = [a / (np.sqrt(b) + config.epsilon) for a, b in zip(mu, nu, strict=True)]
+        # The parameters the update was applied to carry the step's QB router biases.
+        params = all_group(train._apply_qb_betas(before.params, before.pending_qb_betas))
+        updates = [a - b for a, b in zip(all_group(after.params), params, strict=True)]
+
+        def stat(key: str, m=m) -> float:
+            return m[f"{losscheck_logging.PREFIX}adam/all/{key}"]
+
+        np.testing.assert_allclose(stat("mu_rms"), _rms(mu), rtol=1e-5)
+        np.testing.assert_allclose(
+            stat("sqrt_nu_rms"), np.sqrt(np.mean(np.concatenate([x.ravel() for x in nu]))), rtol=1e-5
+        )
+        np.testing.assert_allclose(stat("ratio_rms"), _rms(ratios), rtol=1e-5)
+        np.testing.assert_allclose(stat("ratio_max"), max(np.abs(r).max() for r in ratios), rtol=1e-5)
+        np.testing.assert_allclose(stat("denom_min"), min((np.sqrt(b) + config.epsilon).min() for b in nu), rtol=1e-5)
+        np.testing.assert_allclose(stat("param_rms"), _rms(params), rtol=1e-5)
+        np.testing.assert_allclose(stat("update_rms"), _rms(updates), rtol=1e-3)
+        # The learning rate this step used (the schedule's at step t - 1).
+        lr = m[train._OPTIMIZER_HYPERPARAMS_KEY]["learning_rate"]
+        np.testing.assert_allclose(stat("effective_step"), lr * _rms(ratios), rtol=1e-5)
+        groups = {k.split("/")[2] for k in m if k.startswith(f"{losscheck_logging.PREFIX}adam/")}
+        assert groups == {
+            "all",
+            "embed",
+            "output_proj",
+            "norm",
+            "gated_norm",
+            "attn",
+            "router",
+            "router_bias",
+            "experts",
+            "shared",
+        }
+        np.testing.assert_array_equal(m[losscheck_logging.DROPPED_PER_LAYER_KEY], m[MOE_DROPPED_ASSIGNMENTS_METRIC])
+        load = m[losscheck_logging.LOAD_MAX_OVER_MEAN_PER_LAYER_KEY]
+        assert load.shape == (CONFIG.num_layers,) and np.all(load >= 1.0)
+        assert np.all(load <= CONFIG.num_experts)
+
+
+@pytest.mark.timeout(600)
+def test_losscheck_routing_counts_sum_to_the_valid_assignments(monkeypatch):
+    """Each layer's per-expert counts add up to its valid tokens times k, padding excluded."""
+    monkeypatch.setenv(losscheck_logging.LOSSCHECK_LOGGING_ENV, "1")
+    with use_test_devices(4), jax.set_mesh(_accumulation_mesh()):
+        model = jax.jit(amd.Transformer.init, static_argnums=0)(ACCUMULATION_CONFIG, key=jax.random.key(0))
+        terms = jax.jit(
+            lambda m: m.next_token_loss_terms(
+                PADDED_BATCH.tokens, PADDED_BATCH.loss_weight, mask=PADDED_BATCH.attn_mask, reduction="sum"
+            )
+        )(model)
+    counts = np.asarray(terms.router_metrics[losscheck_logging.EXPERT_COUNTS_METRIC])
+    assert counts.shape == (CONFIG.num_layers, CONFIG.num_experts)
+    np.testing.assert_array_equal(
+        counts.sum(-1), np.sum(np.asarray(PADDED_BATCH.attn_mask.segment_ids[0]) >= 0) * CONFIG.num_experts_per_token
+    )
+
+
+def test_losscheck_host_metrics_name_each_layer():
+    host = {
+        "train/loss": np.float32(1.0),
+        losscheck_logging.GRAD_NORM_KEY: np.float32(2.0),
+        losscheck_logging.DROPPED_PER_LAYER_KEY: np.array([1.0, 3.0], np.float32),
+        losscheck_logging.LOAD_MAX_OVER_MEAN_PER_LAYER_KEY: np.array([1.5, 1.25], np.float32),
+    }
+    assert losscheck_logging.host_metrics(host) == {
+        "losscheck/grad_norm": 2.0,
+        "losscheck/moe/layer_0/dropped_assignments": 1.0,
+        "losscheck/moe/layer_1/dropped_assignments": 3.0,
+        "losscheck/moe/dropped_assignments": 4.0,
+        "losscheck/moe/layer_0/load_max_over_mean": 1.5,
+        "losscheck/moe/layer_1/load_max_over_mean": 1.25,
+        "losscheck/moe/load_max_over_mean_max": 1.5,
+    }
+
+
+def test_losscheck_logging_needs_plain_adam():
+    with pytest.raises(ValueError, match="AdamConfig"):
+        losscheck_logging.LosscheckLogging.from_optimizer_config(AdamConfig(nesterov=True))
+
+
+@pytest.mark.timeout(600)
+def test_losscheck_logging_logs_every_step_through_the_loop(monkeypatch):
+    """The loop logs each step's ``losscheck/`` metrics with the step, per layer for the MoE ones."""
+    monkeypatch.setenv(losscheck_logging.LOSSCHECK_LOGGING_ENV, "1")
+    config = AdamConfig(learning_rate=1e-2, warmup=0.0)
+    optimizer = config.build(NUM_STEPS)
+    logged = collections.defaultdict(dict)
+    monkeypatch.setattr(train.levanter.tracker, "log", lambda metrics, step: logged[step].update(metrics))
+    with use_test_devices(4), jax.set_mesh(compact_grug_mesh(expert_axis_size=2)):
+        step = train._make_train_step(
+            optimizer,
+            POLICY,
+            z_loss_weight=0.0,
+            ema_beta=None,
+            microbatches=1,
+            zero1=False,
+            losscheck=losscheck_logging.LosscheckLogging.from_optimizer_config(config),
+        )
+        init = jax.jit(
+            lambda key: train.initial_state(CONFIG, optimizer=optimizer, mp=POLICY, key=key, ema_beta=None, zero1=False)
+        )
+        run = _run_loop((step, lambda: init(jax.random.key(0))), checkpoint=False)
+    assert run.error is None
+    assert sorted(logged) == list(range(NUM_STEPS))
+    for metrics in logged.values():
+        assert metrics["losscheck/grad_norm"] > 0
+        assert metrics["losscheck/clip_fired"] in (0.0, 1.0)
+        assert metrics["losscheck/adam/all/update_rms"] > 0
+        for layer in range(CONFIG.num_layers):
+            assert metrics[f"losscheck/moe/layer_{layer}/dropped_assignments"] == 0
+            assert metrics[f"losscheck/moe/layer_{layer}/load_max_over_mean"] >= 1
