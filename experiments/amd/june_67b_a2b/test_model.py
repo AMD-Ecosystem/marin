@@ -166,3 +166,50 @@ def test_shared_under_dispatch_rejects_unknown_modes(monkeypatch):
     monkeypatch.setenv(amd.SHARED_UNDER_DISPATCH_ENV, "gate+up")
     with pytest.raises(ValueError):
         amd.shared_under_dispatch()
+
+
+def _dot_generals(params_like, tokens, loss_weight, mask) -> int:
+    """How many ``dot_general`` ops the StableHLO of the loss and gradient has."""
+    params, static = eqx.partition(params_like, eqx.is_array)
+
+    def loss(p):
+        return eqx.combine(p, static).next_token_loss(tokens, loss_weight, mask=mask, return_router_metrics=True)
+
+    return jax.jit(jax.grad(loss, has_aux=True)).lower(params).as_text().count("stablehlo.dot_general")
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("mode", [amd.SharedUnderDispatch.GATE, amd.SharedUnderDispatch.GATE_UP])
+def test_saving_the_shared_expert_gate_up_is_bitwise(mode, monkeypatch):
+    # MARIN_REMAT_SAVE_SHARED=1 only saves the shared gate/up GEMM outputs instead of rerunning those two GEMMs in the
+    # backward: the same loss, metrics and gradients, bit for bit, and two fewer GEMMs in the layer scan's backward.
+    monkeypatch.setenv(amd.SHARED_UNDER_DISPATCH_ENV, mode)
+    with use_test_devices(4), jax.set_mesh(compact_grug_mesh(expert_axis_size=2)):
+        tokens = jax.random.randint(jax.random.key(1), (BATCH, CONFIG.max_seq_len), 0, CONFIG.vocab_size)
+        loss_weight = jnp.ones(tokens.shape).at[:, -1].set(0)
+        mask = AttentionMask(is_causal=True)
+        model = jax.jit(amd.Transformer.init, static_argnums=0)(CONFIG, key=jax.random.key(0))
+        monkeypatch.delenv(amd.REMAT_SAVE_SHARED_ENV, raising=False)
+        assert amd.SHARED_EXPERT_REMAT_SAVE_NAME not in amd.remat_save_names()
+        want = _loss_and_grads(model, tokens, loss_weight, mask)
+        want_dots = _dot_generals(model, tokens, loss_weight, mask)
+        monkeypatch.setenv(amd.REMAT_SAVE_SHARED_ENV, "1")
+        assert amd.SHARED_EXPERT_REMAT_SAVE_NAME in amd.remat_save_names()
+        got = _loss_and_grads(model, tokens, loss_weight, mask)
+        dots = _dot_generals(model, tokens, loss_weight, mask)
+
+    assert dots == want_dots - 2
+    np.testing.assert_array_equal(got[0], want[0])
+    assert jax.tree.structure(got[1]) == jax.tree.structure(want[1])
+    for g, w in zip(jax.tree.leaves(got[1]), jax.tree.leaves(want[1]), strict=True):
+        np.testing.assert_array_equal(g, w)
+    grad_leaves = jax.tree_util.tree_flatten_with_path(got[2])[0]
+    want_leaves = jax.tree_util.tree_flatten_with_path(want[2])[0]
+    for (path, g), (_, w) in zip(grad_leaves, want_leaves, strict=True):
+        np.testing.assert_array_equal(g, w, err_msg=jax.tree_util.keystr(path))
+
+
+def test_remat_save_shared_rejects_other_values(monkeypatch):
+    monkeypatch.setenv(amd.REMAT_SAVE_SHARED_ENV, "yes")
+    with pytest.raises(ValueError):
+        amd.remat_save_names()

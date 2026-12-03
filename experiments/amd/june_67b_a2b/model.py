@@ -22,7 +22,8 @@ Same architecture, parameters and checkpoint layout as ``experiments/june_tpu_67
 - fork overlay: the scan can hand the expert weights' gradient sums to the MoE's FlyDSL weight-gradient kernels
   (``LayerRouting.expert_acc``);
 - fork overlay: ``MARIN_SHARED_UNDER_DISPATCH`` can move the shared expert's gate/up GEMMs under the MoE's dispatch
-  ``all_to_all`` (``SharedUnderDispatch``).
+  ``all_to_all`` (``SharedUnderDispatch``);
+- fork overlay: ``MARIN_REMAT_SAVE_SHARED=1`` also saves those two GEMMs' outputs (``remat_save_names``).
 
 ``Transformer.init`` raises for config values this copy does not implement.
 """
@@ -117,6 +118,9 @@ REMAT_SAVE_NAMES = (
     GATED_NORM_REMAT_SAVE_NAME,
     HEAD_GATE_REMAT_SAVE_NAME,
 )
+# The shared expert's gate and up GEMM outputs ([T, shared_dim] each) under ``SharedUnderDispatch`` gate/gate_up.
+SHARED_EXPERT_REMAT_SAVE_NAME = "shared_expert_gate_up"
+REMAT_SAVE_SHARED_ENV = "MARIN_REMAT_SAVE_SHARED"
 # The q/k head norm's epsilon (June's ``rms_norm`` default).
 _QK_NORM_EPS = 1e-6
 # QBRoutedMoE's normalization: the selected sigmoid combine weights of a token sum to this.
@@ -145,6 +149,18 @@ class SharedUnderDispatch(enum.StrEnum):
 def shared_under_dispatch() -> SharedUnderDispatch:
     """The mode from ``MARIN_SHARED_UNDER_DISPATCH`` (unset or empty: ``off``), read at trace time."""
     return SharedUnderDispatch(os.environ.get(SHARED_UNDER_DISPATCH_ENV) or SharedUnderDispatch.OFF)
+
+
+def remat_save_names() -> tuple[str, ...]:
+    """The names the layer scan's checkpoint saves, read at trace time: ``REMAT_SAVE_NAMES``, and with
+    ``MARIN_REMAT_SAVE_SHARED=1`` (fork overlay) also the shared expert's gate and up GEMM outputs, so the backward's
+    rerun of the block skips those two GEMMs (+2 stacked ``[T, shared_dim]`` copies per layer scan). Only the
+    ``SharedUnderDispatch`` gate and gate_up modes name them; same values, since the backward reads what the forward
+    computed instead of recomputing it from the same operands."""
+    flag = os.environ.get(REMAT_SAVE_SHARED_ENV) or "0"
+    if flag not in ("0", "1"):
+        raise ValueError(f"{REMAT_SAVE_SHARED_ENV} must be 0 or 1, got {flag!r}")
+    return (*REMAT_SAVE_NAMES, SHARED_EXPERT_REMAT_SAVE_NAME) if flag == "1" else REMAT_SAVE_NAMES
 
 
 def check_supported(cfg: GrugModelConfig) -> None:
@@ -449,8 +465,8 @@ class MoEMLP(eqx.Module):
             with jax.named_scope("shared_expert"):
                 # After the top-k: neither shared GEMM can merge with the router GEMM or run ahead of the routing.
                 w_gate, w_up = order_after((shared.w_gate, shared.w_up), selected_experts)
-                gate = jnp.einsum("td,dm->tm", x_flat, w_gate)
-                up = jnp.einsum("td,dm->tm", x_flat, w_up)
+                gate = checkpoint_name(jnp.einsum("td,dm->tm", x_flat, w_gate), SHARED_EXPERT_REMAT_SAVE_NAME)
+                up = checkpoint_name(jnp.einsum("td,dm->tm", x_flat, w_up), SHARED_EXPERT_REMAT_SAVE_NAME)
                 shared_hidden = ActivationFunctionEnum.silu.to_jax_fn()(gate) * up
                 dispatch_tie = gate if shared_mode == SharedUnderDispatch.GATE else shared_hidden
 
@@ -635,7 +651,7 @@ class Transformer(eqx.Module):
         # without them XLA fuses the backward's slices of the saved residuals (about 100 ms per MI355X step).
         checkpoint = functools.partial(
             eqx.filter_checkpoint,
-            policy=jax.checkpoint_policies.save_only_these_names(*REMAT_SAVE_NAMES),
+            policy=jax.checkpoint_policies.save_only_these_names(*remat_save_names()),
             prevent_cse=False,
         )
 
