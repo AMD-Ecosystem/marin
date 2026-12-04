@@ -198,8 +198,10 @@ A background drain then commits each tier to the checkpoint, local disk first, r
 pinned buffers and spill files in place, and deletes each spill file once it is read. The
 checkpoint is complete, and its `metadata.json` written, only after every process has drained.
 Host memory peaks at about twice `max_staged_host_bytes` while a drain overlaps a save, and the
-spill directory needs free space for the overflow. The next save waits for the previous drain,
-so a save interval shorter than the drain stalls training for the difference.
+spill directory needs free space for the overflow. A process killed mid-save leaves its spill
+files behind; a later save on the same host removes them once that process is gone and they
+have sat idle for ten minutes. The next save waits for the previous drain, so a save interval
+shorter than the drain stalls training for the difference.
 
 Resuming resolves the latest checkpoint on process 0 and broadcasts it, so nodes whose cached
 directory listings differ still restore the same step.
