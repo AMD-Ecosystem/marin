@@ -85,8 +85,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int, hidden_dim: int) -> OptimizerConfig:
     """Flat Adam, or ``slurm_train``'s MuonH for a budget of ``--steps`` steps with no warmup."""
     if args.optimizer == "adamw":
-        if args.muonh_dense_ns != "replicated":
-            raise ValueError("--muonh-dense-ns is a MuonH option; --optimizer adamw has no Newton-Schulz")
+        slurm_train.check_muonh_arguments(args)
         learning_rate = ADAMW_LEARNING_RATE if args.learning_rate is None else args.learning_rate
         return AdamConfig(learning_rate=learning_rate, warmup=0.0)
     if w13_param():

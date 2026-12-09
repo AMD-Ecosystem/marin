@@ -208,6 +208,14 @@ def add_muonh_arguments(group) -> None:
     )
 
 
+def check_muonh_arguments(args: argparse.Namespace) -> None:
+    """Refuse ``--muonh-dense-*`` options the chosen optimizer and dense layout would ignore."""
+    if args.optimizer != "muonh" and args.muonh_dense_ns != "replicated":
+        raise ValueError("--muonh-dense-ns is a MuonH option; --optimizer adamw has no Newton-Schulz")
+    if args.muonh_dense_ns != "packed" and (args.muonh_dense_owner_tail or not args.muonh_dense_zero):
+        raise ValueError("--muonh-dense-owner-tail and --no-muonh-dense-zero need --muonh-dense-ns packed")
+
+
 def budget_steps(train_tokens: int, batch_size: int, seq_len: int) -> int:
     return math.ceil(train_tokens / (batch_size * seq_len))
 
@@ -305,6 +313,7 @@ def check_data_budget(
 
 def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int, hidden_dim: int) -> OptimizerConfig:
     """The schedule's length comes from the trainer's step count, which the budget sets."""
+    check_muonh_arguments(args)
     if args.optimizer == "muonh":
         heuristic = MoeMuonHHeuristic(min_lr_ratio=JUNE_MIN_LR_RATIO)
         config = heuristic.build_muonh_config(batch_size, float(args.train_tokens), hidden_dim, seq_len=seq_len)
@@ -322,8 +331,6 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
             dense_zero=args.muonh_dense_zero,
             dense_owner_tail=args.muonh_dense_owner_tail,
         )
-    if args.muonh_dense_ns != "replicated":
-        raise ValueError("--muonh-dense-ns is a MuonH option; --optimizer adamw has no Newton-Schulz")
     if args.learning_rate is None:
         raise ValueError("--optimizer adamw needs --learning-rate")
     return AdamConfig(
