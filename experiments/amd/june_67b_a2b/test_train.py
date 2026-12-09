@@ -27,6 +27,7 @@ from levanter.grug.attention import AttentionMask
 from levanter.grug.grug_moe import MOE_DROPPED_ASSIGNMENTS_METRIC, MOE_SKIPPED_PADDING_ASSIGNMENTS_METRIC
 from levanter.grug.sharding import compact_grug_mesh
 from levanter.optim.config import AdamConfig
+from levanter.optim.muon import ScaleByMuonState
 from levanter.testing.devices import use_test_devices
 from levanter.utils.logging import LoadingTimeTrackerIterator
 
@@ -34,7 +35,9 @@ from experiments.amd.june_67b_a2b import losscheck_logging, train
 from experiments.amd.june_67b_a2b import model as amd
 from experiments.amd.june_67b_a2b.parallel import mark_batch_reduced
 from experiments.june_tpu_67b_a2b.checkpointing import restore_grug_state_from_checkpoint
+from experiments.june_tpu_67b_a2b.moe.adamh import ScaleByAdamHState
 from experiments.june_tpu_67b_a2b.moe.model import GrugModelConfig
+from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
 
 CONFIG = GrugModelConfig(
     vocab_size=32,
@@ -819,10 +822,11 @@ def test_w13_compute_layout_adds_no_stacked_copies_and_gathers_one_fused_shard(z
         assert sum(k * n for k, n in fused_gathers.items()) == sum(k * n for k, n in split_gathers.items())
 
 
-def _losscheck_steps(monkeypatch, *, logging: bool, microbatches: int, zero1: bool, policy, steps: int = 3):
-    """``steps`` Adam steps (a clip that fires on the first steps) with ``MARIN_LOSSCHECK_LOGGING`` off or on: the
-    host states before and after each step, the losses and each step's host metrics."""
-    config = AdamConfig(learning_rate=1e-2, warmup=0.0, max_grad_norm=0.5)
+def _losscheck_steps(monkeypatch, *, logging: bool, microbatches: int, zero1: bool, policy, steps: int = 3, config=None):
+    """``steps`` steps of ``config`` (default: Adam with a clip that fires on the first steps) with
+    ``MARIN_LOSSCHECK_LOGGING`` off or on: the host states before and after each step, the losses and each step's host
+    metrics."""
+    config = config or AdamConfig(learning_rate=1e-2, warmup=0.0, max_grad_norm=0.5)
     optimizer = config.build(10)
     monkeypatch.setenv(losscheck_logging.LOSSCHECK_LOGGING_ENV, "1" if logging else "0")
     with jax.set_mesh(_accumulation_mesh()):
@@ -883,7 +887,7 @@ def test_losscheck_logging_reports_the_step_without_changing_it(monkeypatch, mic
     assert any(bool(f) for f in fired)
     for t, m in enumerate(metrics, start=1):
         before, after = states[t - 1], states[t]
-        adam = losscheck_logging._adam_state(after.opt_state)
+        adam = losscheck_logging._leaf_states(after.params, after.opt_state)
         # The "all" group leaves out the router bias, which the QB thresholds set.
         trained = [
             not jax.tree_util.keystr(path).endswith(".router_bias")
@@ -893,8 +897,9 @@ def test_losscheck_logging_reports_the_step_without_changing_it(monkeypatch, mic
         def all_group(tree, trained=trained):
             return [x for x, keep in zip(jax.tree.leaves(tree), trained, strict=True) if keep]
 
-        mu = [x / (1 - config.beta1**t) for x in all_group(adam.mu)]
-        nu = [x / (1 - config.beta2**t) for x in all_group(adam.nu)]
+        assert all(isinstance(x, losscheck_logging._MomentsLeaf) for x in adam)
+        mu = [x.mu / (1 - config.beta1**t) for x in all_group(adam)]
+        nu = [x.nu / (1 - config.beta2**t) for x in all_group(adam)]
         ratios = [a / (np.sqrt(b) + config.epsilon) for a, b in zip(mu, nu, strict=True)]
         # The parameters the update was applied to carry the step's QB router biases.
         params = all_group(train._apply_qb_betas(before.params, before.pending_qb_betas))
@@ -934,6 +939,54 @@ def test_losscheck_logging_reports_the_step_without_changing_it(monkeypatch, mic
         assert np.all(load <= CONFIG.num_experts)
 
 
+@pytest.mark.timeout(900)
+def test_losscheck_logging_reports_muonh_steps_without_changing_them(monkeypatch):
+    """Fork overlay: with June's MuonH, ``MARIN_LOSSCHECK_LOGGING=1`` leaves three steps bit for bit as they are
+    without it; it reports each optimizer group's pre-clip gradient norm and clip, the MuonH momentum, and the Adam
+    and AdamH moments over the leaves they update."""
+    config = GrugMoeMuonHConfig(learning_rate=1e-2, adam_lr=1e-2, warmup=0.0, max_grad_norm=0.5)
+    with use_test_devices(4):
+        want_states, want_losses, _, _ = _losscheck_steps(
+            monkeypatch, logging=False, microbatches=2, zero1=True, policy=MIXED_POLICY, config=config
+        )
+        states, losses, metrics, _ = _losscheck_steps(
+            monkeypatch, logging=True, microbatches=2, zero1=True, policy=MIXED_POLICY, config=config
+        )
+    assert losses == want_losses
+    for got, want in zip(states, want_states, strict=True):
+        for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want), strict=True):
+            np.testing.assert_array_equal(a, b, err_msg=jax.tree_util.keystr(path))
+
+    for t, m in enumerate(metrics, start=1):
+        after = states[t]
+        leaf_states = losscheck_logging._leaf_states(after.params, after.opt_state)
+        kinds = {s.kind for s in leaf_states}
+        assert kinds == {optax.ScaleByAdamState, ScaleByAdamHState, ScaleByMuonState}
+        trained = [
+            not jax.tree_util.keystr(path).endswith(".router_bias")
+            for path, _ in jax.tree_util.tree_leaves_with_path(after.params)
+        ]
+        kept = [s for s, keep in zip(leaf_states, trained, strict=True) if keep]
+        momentum = [s.momentum for s in kept if isinstance(s, losscheck_logging._MomentumLeaf)]
+        mu = [s.mu / (1 - config.beta1**t) for s in kept if isinstance(s, losscheck_logging._MomentsLeaf)]
+
+        def stat(key: str, m=m) -> float:
+            return m[f"{losscheck_logging.PREFIX}adam/all/{key}"]
+
+        np.testing.assert_allclose(stat("momentum_rms"), _rms(momentum), rtol=1e-5)
+        np.testing.assert_allclose(stat("mu_rms"), _rms(mu), rtol=1e-5)
+        assert losscheck_logging.CLIP_FIRED_KEY not in m
+        norms = {group: m[f"{losscheck_logging.GRAD_NORM_KEY}/{group}"] for group in ("muonh", "adamh", "adam")}
+        np.testing.assert_allclose(
+            np.sqrt(sum(n**2 for n in norms.values())), m[losscheck_logging.GRAD_NORM_KEY], rtol=1e-5
+        )
+        for group, norm in norms.items():
+            assert m[f"{losscheck_logging.CLIP_FIRED_KEY}/{group}"] == float(norm >= 0.5)
+        assert "momentum_rms" not in {
+            k.split("/")[3] for k in m if k.startswith(f"{losscheck_logging.PREFIX}adam/embed/")
+        }
+
+
 @pytest.mark.timeout(600)
 def test_losscheck_routing_counts_sum_to_the_valid_assignments(monkeypatch):
     """Each layer's per-expert counts add up to its valid tokens times k, padding excluded."""
@@ -970,7 +1023,7 @@ def test_losscheck_host_metrics_name_each_layer():
     }
 
 
-def test_losscheck_logging_needs_plain_adam():
+def test_losscheck_logging_needs_adam_without_nesterov_or_muonh():
     with pytest.raises(ValueError, match="AdamConfig"):
         losscheck_logging.LosscheckLogging.from_optimizer_config(AdamConfig(nesterov=True))
 

@@ -6,14 +6,20 @@
 With the switch on, the train step also returns, and the loop logs with the step's other metrics (one host transfer):
 
 - ``losscheck/grad_norm``: the global norm of the gradients the optimizer gets (before its clip), and
-  ``losscheck/clip_fired``: 1 when Adam's global-norm clip scaled them (``grad_norm >= max_grad_norm``, optax's rule);
+  ``losscheck/clip_fired``: 1 when Adam's global-norm clip scaled them (``grad_norm >= max_grad_norm``, optax's rule).
+  June's MuonH (``GrugMoeMuonHConfig``) clips each optimizer group (``muonh``, ``adamh``, ``adam``) by its own norm,
+  so with its ``max_grad_norm`` set it logs ``losscheck/grad_norm/<opt group>`` and ``losscheck/clip_fired/<opt
+  group>`` as well;
 - per parameter group (``parameter_group``) and over all parameters but the router bias (``all``),
-  ``losscheck/adam/<group>/<stat>``, from Adam's state after the step's update, bias-corrected as the update used it
-  (``m_hat = mu / (1 - b1^t)``, ``v_hat = nu / (1 - b2^t)``): ``grad_rms``, ``mu_rms`` (of ``m_hat``), ``sqrt_nu_rms``
-  (RMS of ``sqrt(v_hat)``), ``denom_min`` (the smallest ``sqrt(v_hat) + eps``), ``ratio_rms`` and ``ratio_max`` (RMS
-  and largest magnitude of Adam's direction ``m_hat / (sqrt(v_hat) + eps)``), ``effective_step`` (learning rate x
-  ``ratio_rms``), ``update_rms`` (the update applied, weight decay and learning rate included), ``param_rms`` (the
-  parameters it was applied to) and ``update_over_param``;
+  ``losscheck/adam/<group>/<stat>``: ``grad_rms``, ``update_rms`` (the update applied, weight decay and learning rate
+  included), ``param_rms`` (the parameters it was applied to) and ``update_over_param``; over the group's leaves an
+  Adam or AdamH state updates, from that state after the step's update, bias-corrected as the update used it
+  (``m_hat = mu / (1 - b1^t)``, ``v_hat = nu / (1 - b2^t)``): ``mu_rms`` (of ``m_hat``), ``sqrt_nu_rms`` (RMS of
+  ``sqrt(v_hat)``), ``denom_min`` (the smallest ``sqrt(v_hat) + eps``), ``ratio_rms`` and ``ratio_max`` (RMS and
+  largest magnitude of Adam's direction ``m_hat / (sqrt(v_hat) + eps)``), and over the plain-Adam leaves
+  ``effective_step`` (their learning rate x the direction, RMS); over the leaves MuonH updates, ``momentum_rms`` (RMS
+  of its momentum buffer after the step). The prefix stays ``adam/`` for every optimizer, so dashboards keep their
+  keys;
 - per MoE layer, ``losscheck/moe/layer_<i>/dropped_assignments`` (capacity drops summed over shards and microbatches,
   the step's existing ``moe/dropped_assignments``) and ``losscheck/moe/layer_<i>/load_max_over_mean`` and
   ``load_cv`` (the busiest expert's routed assignments over the mean, and the coefficient of variation, of the
@@ -34,6 +40,10 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from levanter.optim.config import AdamConfig, OptimizerConfig
+from levanter.optim.muon import ScaleByMuonState
+
+from experiments.june_tpu_67b_a2b.moe.adamh import ScaleByAdamHState
+from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
 
 LOSSCHECK_LOGGING_ENV = "MARIN_LOSSCHECK_LOGGING"
 PREFIX = "losscheck/"
@@ -76,21 +86,59 @@ def parameter_group(path: tuple) -> str:
     return "other"
 
 
-def _adam_state(opt_state) -> optax.ScaleByAdamState:
-    found = [
-        s
-        for s in jax.tree.leaves(opt_state, is_leaf=lambda x: isinstance(x, optax.ScaleByAdamState))
-        if isinstance(s, optax.ScaleByAdamState)
-    ]
-    if len(found) != 1:
-        raise ValueError(f"{LOSSCHECK_LOGGING_ENV}=1 expects one Adam state in the optimizer state, found {len(found)}")
-    return found[0]
-
-
-def _learning_rate(opt_state) -> jax.Array | None:
+def _hyperparams(opt_state) -> dict:
     if isinstance(opt_state, optax.MultiStepsState):
         opt_state = opt_state.inner_opt_state
-    return dict(getattr(opt_state, "hyperparams", {})).get("learning_rate")
+    return dict(getattr(opt_state, "hyperparams", {}))
+
+
+_MOMENT_STATES = (optax.ScaleByAdamState, ScaleByAdamHState, ScaleByMuonState)
+# The optimizer group of the leaves each state updates in June's MuonH (``GrugMoeMuonHConfig``).
+_OPTIMIZER_GROUP = {optax.ScaleByAdamState: "adam", ScaleByAdamHState: "adamh", ScaleByMuonState: "muonh"}
+
+
+@dataclasses.dataclass(frozen=True)
+class _MomentsLeaf:
+    """Adam's or AdamH's moments of one parameter leaf (``kind``: the state's type)."""
+
+    kind: type
+    mu: jax.Array
+    nu: jax.Array
+    count: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class _MomentumLeaf:
+    """MuonH's momentum buffer of one parameter leaf."""
+
+    momentum: jax.Array
+    kind: type = ScaleByMuonState
+
+
+def _leaf_states(params, opt_state) -> list[_MomentsLeaf | _MomentumLeaf]:
+    """Per leaf of ``params``, the one state that updates it. Masked optimizer groups (``optax.multi_transform``)
+    hold ``MaskedNode`` where another group's state does."""
+    treedef = jax.tree.structure(params)
+    found: dict[int, _MomentsLeaf | _MomentumLeaf] = {}
+    states = jax.tree.leaves(opt_state, is_leaf=lambda x: isinstance(x, _MOMENT_STATES))
+    for state in (s for s in states if isinstance(s, _MOMENT_STATES)):
+        if isinstance(state, ScaleByMuonState):
+            columns = [treedef.flatten_up_to(state.momentum_buffer)]
+        else:
+            columns = [treedef.flatten_up_to(state.mu), treedef.flatten_up_to(state.nu)]
+        for i, values in enumerate(zip(*columns, strict=True)):
+            if not isinstance(values[0], jax.Array | np.ndarray):
+                continue
+            if i in found:
+                raise ValueError(f"{LOSSCHECK_LOGGING_ENV}=1: two optimizer states update parameter leaf {i}")
+            if isinstance(state, ScaleByMuonState):
+                found[i] = _MomentumLeaf(values[0])
+            else:
+                found[i] = _MomentsLeaf(type(state), values[0], values[1], state.count)
+    missing = [i for i in range(treedef.num_leaves) if i not in found]
+    if missing:
+        raise ValueError(f"{LOSSCHECK_LOGGING_ENV}=1: no optimizer state updates parameter leaves {missing}")
+    return [found[i] for i in range(treedef.num_leaves)]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -101,29 +149,46 @@ class LosscheckLogging:
     beta2: float
     epsilon: float
     max_grad_norm: float | None
+    clip_per_optimizer_group: bool = False
+    """June's MuonH clips each optimizer group by its own global norm; Adam clips all gradients together."""
 
     @staticmethod
     def from_optimizer_config(config: OptimizerConfig) -> LosscheckLogging:
+        if isinstance(config, GrugMoeMuonHConfig):
+            return LosscheckLogging(
+                config.beta1, config.beta2, config.epsilon, config.max_grad_norm, clip_per_optimizer_group=True
+            )
         if not isinstance(config, AdamConfig) or config.nesterov:
-            raise ValueError(f"{LOSSCHECK_LOGGING_ENV}=1 needs Levanter's AdamConfig without nesterov, got {config!r}")
+            raise ValueError(
+                f"{LOSSCHECK_LOGGING_ENV}=1 needs Levanter's AdamConfig without nesterov or June's GrugMoeMuonHConfig, "
+                f"got {config!r}"
+            )
         return LosscheckLogging(config.beta1, config.beta2, config.epsilon, config.max_grad_norm)
 
     def step_metrics(self, *, grads, params, updates, opt_state) -> dict[str, jax.Array]:
-        """The gradient-norm and Adam statistics of a step, inside the jitted step. ``params`` are the parameters the
-        update was computed for, ``updates`` the update applied to them, ``opt_state`` the state the update returned."""
+        """The gradient-norm and optimizer statistics of a step, inside the jitted step. ``params`` are the parameters
+        the update was computed for, ``updates`` the update applied to them, ``opt_state`` the state the update
+        returned."""
         grad_norm = optax.global_norm(grads)
         out: dict[str, jax.Array] = {GRAD_NORM_KEY: grad_norm}
-        if self.max_grad_norm:
+        if self.max_grad_norm and not self.clip_per_optimizer_group:
             # optax.clip_by_global_norm scales unless grad_norm < max_grad_norm.
             out[CLIP_FIRED_KEY] = (grad_norm >= self.max_grad_norm).astype(jnp.float32)
-        adam = _adam_state(opt_state)
         structure = jax.tree.structure(params)
-        for name, tree in (("grads", grads), ("updates", updates), ("mu", adam.mu), ("nu", adam.nu)):
+        for name, tree in (("grads", grads), ("updates", updates)):
             if jax.tree.structure(tree) != structure:
                 raise ValueError(f"{LOSSCHECK_LOGGING_ENV}=1: the {name} tree differs from the parameters'")
-        t = adam.count.astype(jnp.float32)
-        mu_scale = 1.0 / (1.0 - jnp.float32(self.beta1) ** t)
-        nu_scale = 1.0 / (1.0 - jnp.float32(self.beta2) ** t)
+        states = _leaf_states(params, opt_state)
+        if self.max_grad_norm and self.clip_per_optimizer_group:
+            for kind, group in _OPTIMIZER_GROUP.items():
+                group_grads = [g for g, s in zip(jax.tree.leaves(grads), states, strict=True) if s.kind is kind]
+                if group_grads:
+                    norm = optax.global_norm(group_grads)
+                    out[f"{GRAD_NORM_KEY}/{group}"] = norm
+                    out[f"{CLIP_FIRED_KEY}/{group}"] = (norm >= self.max_grad_norm).astype(jnp.float32)
+        hyperparams = _hyperparams(opt_state)
+        # Plain Adam's learning rate: June's MuonH names it adam_lr, Levanter's Adam learning_rate.
+        adam_lr = hyperparams.get("adam_lr", hyperparams.get("learning_rate"))
         eps = jnp.float32(self.epsilon)
 
         sums: dict[str, dict[str, list]] = {}
@@ -131,50 +196,70 @@ class LosscheckLogging:
             jax.tree_util.tree_leaves_with_path(params),
             jax.tree.leaves(grads),
             jax.tree.leaves(updates),
-            jax.tree.leaves(adam.mu),
-            jax.tree.leaves(adam.nu),
+            states,
             strict=True,
         )
-        for (path, p), g, u, mu, nu in leaves:
+        for (path, p), g, u, state in leaves:
             f32 = jnp.float32
             p, g, u = p.astype(f32), g.astype(f32), u.astype(f32)
-            m_hat = mu.astype(f32) * mu_scale
-            v_hat = nu.astype(f32) * nu_scale
-            denom = jnp.sqrt(v_hat) + eps
-            ratio = m_hat / denom
             leaf = {
                 "count": jnp.float32(p.size),
                 "grad_sq": jnp.sum(g * g),
-                "mu_sq": jnp.sum(m_hat * m_hat),
-                "nu_sum": jnp.sum(v_hat),
-                "denom_min": jnp.min(denom),
-                "ratio_sq": jnp.sum(ratio * ratio),
-                "ratio_max": jnp.max(jnp.abs(ratio)),
                 "update_sq": jnp.sum(u * u),
                 "param_sq": jnp.sum(p * p),
             }
+            if isinstance(state, _MomentumLeaf):
+                leaf["muon_count"] = jnp.float32(p.size)
+                leaf["momentum_sq"] = jnp.sum(jnp.square(state.momentum.astype(f32)))
+            else:
+                t = state.count.astype(f32)
+                m_hat = state.mu.astype(f32) / (1.0 - jnp.float32(self.beta1) ** t)
+                v_hat = state.nu.astype(f32) / (1.0 - jnp.float32(self.beta2) ** t)
+                denom = jnp.sqrt(v_hat) + eps
+                ratio = m_hat / denom
+                leaf.update(
+                    {
+                        "adam_count": jnp.float32(p.size),
+                        "mu_sq": jnp.sum(m_hat * m_hat),
+                        "nu_sum": jnp.sum(v_hat),
+                        "denom_min": jnp.min(denom),
+                        "ratio_sq": jnp.sum(ratio * ratio),
+                        "ratio_max": jnp.max(jnp.abs(ratio)),
+                    }
+                )
+                if state.kind is optax.ScaleByAdamState:
+                    leaf["plain_adam_count"] = jnp.float32(p.size)
+                    leaf["ratio_sq_plain"] = leaf["ratio_sq"]
             own = parameter_group(path)
             for group in (own,) if own == ROUTER_BIAS_GROUP else (own, ALL_GROUP):
                 acc = sums.setdefault(group, {})
                 for key, value in leaf.items():
                     acc.setdefault(key, []).append(value)
 
-        lr = _learning_rate(opt_state)
         for group, acc in sums.items():
             count = sum(acc["count"])
             stats = {
                 "grad_rms": jnp.sqrt(sum(acc["grad_sq"]) / count),
-                "mu_rms": jnp.sqrt(sum(acc["mu_sq"]) / count),
-                "sqrt_nu_rms": jnp.sqrt(sum(acc["nu_sum"]) / count),
-                "denom_min": jnp.min(jnp.stack(acc["denom_min"])),
-                "ratio_rms": jnp.sqrt(sum(acc["ratio_sq"]) / count),
-                "ratio_max": jnp.max(jnp.stack(acc["ratio_max"])),
                 "update_rms": jnp.sqrt(sum(acc["update_sq"]) / count),
                 "param_rms": jnp.sqrt(sum(acc["param_sq"]) / count),
             }
             stats["update_over_param"] = stats["update_rms"] / jnp.maximum(stats["param_rms"], 1e-30)
-            if lr is not None:
-                stats["effective_step"] = jnp.asarray(lr, jnp.float32) * stats["ratio_rms"]
+            if "adam_count" in acc:
+                adam_count = sum(acc["adam_count"])
+                stats.update(
+                    {
+                        "mu_rms": jnp.sqrt(sum(acc["mu_sq"]) / adam_count),
+                        "sqrt_nu_rms": jnp.sqrt(sum(acc["nu_sum"]) / adam_count),
+                        "denom_min": jnp.min(jnp.stack(acc["denom_min"])),
+                        "ratio_rms": jnp.sqrt(sum(acc["ratio_sq"]) / adam_count),
+                        "ratio_max": jnp.max(jnp.stack(acc["ratio_max"])),
+                    }
+                )
+            if "plain_adam_count" in acc and adam_lr is not None:
+                plain_rms = jnp.sqrt(sum(acc["ratio_sq_plain"]) / sum(acc["plain_adam_count"]))
+                stats["effective_step"] = jnp.asarray(adam_lr, jnp.float32) * plain_rms
+            if "muon_count" in acc:
+                stats["momentum_rms"] = jnp.sqrt(sum(acc["momentum_sq"]) / sum(acc["muon_count"]))
             out.update({f"{PREFIX}adam/{group}/{key}": value for key, value in stats.items()})
         return out
 
