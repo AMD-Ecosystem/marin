@@ -167,7 +167,7 @@ _PACKED_PRELUDE = textwrap.dedent(
     from jax.sharding import PartitionSpec as P
     from jax.sharding import reshard
     from levanter.grug.sharding import compact_grug_mesh
-    from levanter.optim.grugmuon import _grug_scale_with_muon
+    from levanter.optim.grugmuon import _grug_scale_with_muon, _zeropower_via_newtonschulz_replicated
 
     from experiments.june_tpu_67b_a2b.moe import packed_newton_schulz as packed_ns
     from experiments.june_tpu_67b_a2b.moe.optimizer import scale_with_grug_muonh
@@ -230,21 +230,38 @@ _PACKED_PRELUDE = textwrap.dedent(
             assert np.array_equal(x, y), (what, jax.tree_util.keystr(path), float(np.max(np.abs(x - y))))
 
 
-    def assert_close(a, b, what, tolerance=0.1):
-        # Relative Frobenius distance per leaf. One bf16 bit of the Newton-Schulz normalization moves a thin matrix's
-        # small singular values through the quintic's steep part five times: an 8 x 128 GatedNorm leaf moved by 4.4%
-        # between batch counts here, the other leaves by about 1e-5. A wrong matrix or orientation moves it by ~1.
+    THIN = 8
+
+
+    def relative_distance(x, y):
+        return float(np.linalg.norm(x - y) / max(np.linalg.norm(y), 1e-30))
+
+
+    def assert_close(a, b, what, tolerance=1e-4, thin_tolerance=0.1):
+        # Relative Frobenius distance per leaf, on normal draws. XLA:CPU picks the Newton-Schulz normalization's
+        # reduction order per program and one bf16 bit of it moves a thin matrix's small singular values through the
+        # quintic's steep part five times: the replicated reference's own 8 x 128 GatedNorm matrices move by a few
+        # percent with the surrounding program, the other leaves by about 1e-5. So only the thin leaves get the
+        # loose bound; a wrong matrix or orientation moves any leaf by ~1.
         for (path, x), y in zip(jax.tree_util.tree_leaves_with_path(a), jax.tree.leaves(b), strict=True):
-            distance = np.linalg.norm(x - y) / np.linalg.norm(y)
-            assert distance <= tolerance, (what, jax.tree_util.keystr(path), float(distance))
+            bound = thin_tolerance if min(x.shape[-2:]) <= THIN else tolerance
+            distance = relative_distance(x, y)
+            assert distance <= bound, (what, jax.tree_util.keystr(path), distance)
 
 
     def assert_ulps(a, b, params, what, ulps=4):
-        # The hyperball's norms may reduce in another order (see packed_newton_schulz), which its cancelling
-        # ``new / |new| * |param| - param`` turns into a few ulps of the parameter: bound the update by that.
+        # The hyperball's norms may reduce in another order (see packed_newton_schulz: the replicated path reads a
+        # tall leaf's update through Newton-Schulz's transpose), which its cancelling ``new / |new| * |param| - param``
+        # turns into a few ulps of the parameter: bound the update by that, and require the other leaves bitwise.
         for (path, x), y, p in zip(jax.tree_util.tree_leaves_with_path(a), jax.tree.leaves(b), jax.tree.leaves(params)):
-            bound = ulps * np.spacing(np.float32(np.max(np.abs(p))))
+            tall_stack = x.ndim == 3 and x.shape[1] > x.shape[2]
+            bound = ulps * np.spacing(np.float32(np.max(np.abs(p)))) if tall_stack else 0.0
             assert np.max(np.abs(x - y)) <= bound, (what, jax.tree_util.keystr(path), float(np.max(np.abs(x - y))))
+
+
+    def assert_no_conditional(hlo):
+        # A device-dependent ``switch`` compiles to a runtime ``conditional``, which syncs the host on GPU.
+        assert "conditional(" not in hlo, [l for l in hlo.splitlines() if "conditional(" in l][:3]
 
 
     def collectives(hlo):
@@ -346,39 +363,66 @@ def test_packed_newton_schulz_matches_each_matrix_bitwise(replicas, scope):
             plan = packed_ns.make_plan([grads[k] for k in names], {scope!r}, False)
             square = plan.layout.groups[[g.shape for g in plan.layout.groups].index((D, D))]
             assert square.n == 2 * layers + 1 and square.k_rest == 1, square
-            out = jax.jit(
-                lambda g, p: packed_ns.packed_directions(
-                    plan, g, p, 0.02, steps=5, eps=1e-8, coefficient_type="quintic"
-                )
-            )([grads[k] for k in names], [params[k] for k in names])
+            packed = jax.jit(
+                lambda g: packed_ns.packed_directions(plan, g, steps=5, eps=1e-8, coefficient_type="quintic")
+            )
+            out = packed([grads[k] for k in names])
             muon = _grug_scale_with_muon(momentum=0.0, nesterov=False, muon_eps=1e-8)
             reference = jax.jit(lambda g, p: muon.update(g, muon.init(p), p)[0])(grads, params)
-        for name, (u, _) in zip(names, out):
+            assert_no_conditional(packed.lower([grads[k] for k in names]).compile().as_text())
+        for name, u in zip(names, out):
             scaled = np.asarray(u.astype(jnp.float32) * packed_ns.shape_scale(grads[name].shape[-2:]))
             assert np.array_equal(scaled, np.asarray(reference[name])), name
-        assert np.all(np.asarray(out[names.index("q")][0][1]) == 0)
+        assert np.all(np.asarray(out[names.index("q")][1]) == 0)
+
+        # On normal draws the normalization may reduce in another order in each program (``synthetic_tree``): each
+        # packed matrix is the per-matrix Newton-Schulz jitted on its own within that sensitivity (``assert_close``).
+        normal = synthetic_tree(layers, 2)
+        with jax.set_mesh(mesh):
+            normal = replicated(normal)
+            out = packed([normal[k] for k in names])
+            alone = jax.jit(lambda x: _zeropower_via_newtonschulz_replicated(x, 5, 1e-8, "quintic"))
+        for name, u in zip(names, out):
+            x, u = np.asarray(normal[name]), np.asarray(u.astype(jnp.float32))
+            for i, matrix in enumerate(x if x.ndim == 3 else x[None]):
+                got = u[i] if x.ndim == 3 else u
+                expected = np.asarray(alone(jnp.asarray(matrix)))
+                assert_close({{(name, i): got}}, {{(name, i): expected}}, "normal draws", tolerance=1e-3)
         """,
     )
 
 
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize(
-    ("replicas", "scope", "zero"),
-    [(2, "intra_node", True), (2, "all", True), (2, "all", False), (8, "intra_node", True), (8, "all", True)],
+    ("replicas", "scope", "zero", "layers"),
+    [
+        (2, "intra_node", True, None),
+        (2, "all", True, None),
+        (2, "all", False, None),
+        (8, "intra_node", True, None),
+        (8, "all", True, None),
+        # Fewer matrices per group than spread devices: no group spreads over the nodes (k_main = 0).
+        (2, "all", True, 2),
+        (2, "intra_node", False, 2),
+    ],
 )
-def test_packed_muonh_steps_match_the_replicated_steps(replicas, scope, zero):
+def test_packed_muonh_steps_match_the_replicated_steps(replicas, scope, zero, layers):
     # Three MuonH steps (momentum, Nesterov, Newton-Schulz, shape scale, hyperball), applied in turn. The momentum is
     # bitwise the replicated path's, sharded over the spread devices with ZeRO-dense. With small integer inputs and
-    # momentum 0.5 (exact Newton-Schulz inputs, ``synthetic_tree``) the updates are within the hyperball norms'
-    # reduction-order ulps; with June's momentum on normal draws, within the bf16 Newton-Schulz's 1-bit sensitivity
-    # (``assert_close``).
+    # momentum 0.5 (exact Newton-Schulz inputs, ``synthetic_tree``) the updates are bitwise but for a few ulps on the
+    # tall stacks (``assert_ulps``); with June's momentum on normal draws, within the reference's own reduction-order
+    # sensitivity (``assert_close``).
+    layers = layers or 4 * replicas + 1
     _run_on(
         8 * replicas,
         f"""
         mesh = compact_grug_mesh(expert_axis_size=8, replica_axis_size={replicas})
-        layers = 4 * {replicas} + 1
+        layers = {layers}
         packed_settings = dict(dense_orthogonalization="packed", dense_ns_scope={scope!r}, dense_zero={zero})
-        for small_integers, momentum in ((True, 0.5), (False, 0.95)):
+        # At 2 layers the bf16 Newton-Schulz's reduction-order sensitivity on normal draws reaches ~1e-2 on the k/v
+        # stacks, so the normal-draw comparison (``assert_close``) runs on the larger trees only.
+        variants = ((True, 0.5), (False, 0.95)) if layers > 2 else ((True, 0.5),)
+        for small_integers, momentum in variants:
             grads = synthetic_tree(layers, 0, small_integers)
             params = synthetic_tree(layers, 1, small_integers)
             grads["q"] = grads["q"].at[1].set(0.0)
@@ -401,6 +445,7 @@ def test_packed_muonh_steps_match_the_replicated_steps(replicas, scope, zero):
             assert all(e is None for e in momentum_specs["q"]) and all(e is None for e in momentum_specs["k"])
         assert momentum_specs["experts"] is None
 
+        assert_no_conditional(hlo)
         # Only 16-bit collectives: no f32 gather.
         found = collectives(hlo)
         assert not collectives(reference_hlo), collectives(reference_hlo)
@@ -411,8 +456,9 @@ def test_packed_muonh_steps_match_the_replicated_steps(replicas, scope, zero):
             # One gather inside each node.
             assert [c[2] for c in gathers] == [local], found
         else:
-            # The square group's main part over every device, the rest inside the node.
-            assert sorted(c[2] for c in gathers) == [local, spread], found
+            # The square group's main part over every device (when it has a matrix per device), the rest in the node.
+            expected = [local, spread] if 2 * layers + 1 >= spread else [local]
+            assert sorted(c[2] for c in gathers) == expected, found
         to_all = [c for c in found if c[0] == "all-to-all"]
         # ZeRO-dense hands each owner its matrices with one all-to-all per group, over all the spread devices.
         assert len(to_all) == (4 if {zero} else 0), found
@@ -454,8 +500,8 @@ def test_packed_falls_back_to_replicated_with_a_data_axis():
 @pytest.mark.parametrize("scope", ["intra_node", "all"])
 def test_june_muonh_step_with_packed_dense_newton_schulz(scope):
     # Three steps of June's MuonH (GrugMoeMuonHConfig) on the AMD copy's tree with ZeRO-1: the 4-D expert banks
-    # (hero path) and every optimizer state are bitwise those of the replicated dense path, the dense updates are
-    # within the Newton-Schulz's 1-bit sensitivity, and the dense momentum is sharded over the spread devices.
+    # (hero path), every optimizer state and every update (normal draws) are bitwise those of the replicated dense
+    # path, and the dense momentum is sharded over the spread devices.
     _run_on(
         4,
         f"""
@@ -494,15 +540,10 @@ def test_june_muonh_step_with_packed_dense_newton_schulz(scope):
 
         reference, mask, reference_specs = run("replicated")
         packed, _, packed_specs = run("packed")
-        dense = [m == "muonh" for m in jax.tree.leaves(mask)]
-        ndims = [x.ndim for x in jax.tree.leaves(reference[0][0])]
+        assert any(m == "muonh" for m in jax.tree.leaves(mask))
         for (ref_updates, ref_state), (updates, state) in zip(reference, packed, strict=True):
             assert_bitwise(state, ref_state, "optimizer state")
-            for x, y, d, nd in zip(jax.tree.leaves(updates), jax.tree.leaves(ref_updates), dense, ndims, strict=True):
-                if d and nd in (2, 3):
-                    assert np.linalg.norm(x - y) <= 0.1 * np.linalg.norm(y)
-                else:
-                    assert np.array_equal(x, y)
+            assert_bitwise(updates, ref_updates, "update")
         axes = ("replica_dcn", "expert") if {scope!r} == "all" else ("expert",)
         changed = [(a, b) for a, b in zip(reference_specs, packed_specs) if a != b]
         assert changed and all(any(e in (axes, axes[0]) for e in b) for _, b in changed), changed

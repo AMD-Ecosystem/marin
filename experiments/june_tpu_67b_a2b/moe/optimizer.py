@@ -20,7 +20,6 @@ from experiments.june_tpu_67b_a2b.moe.packed_newton_schulz import (
     DenseOrthogonalization,
     PackedPlan,
     PackedScope,
-    hyperball_delta,
     make_plan,
     packed_directions,
     shape_scale,
@@ -121,9 +120,9 @@ def scale_with_grug_muonh(
 
     ``dense_orthogonalization="packed"`` spreads the 2-D and 3-D leaves' Newton-Schulz over the mesh
     (``packed_newton_schulz``) over ``dense_ns_scope``'s axes; with ``dense_zero`` their momentum is also stored and
-    updated sharded over those axes (ZeRO-dense). Each matrix's owner also computes its hyperball norms. Other leaves,
-    and meshes the packed layout does not cover, take the replicated path. The state is ``ScaleByMuonState`` either
-    way, so checkpoints restore across the two."""
+    updated sharded over those axes (ZeRO-dense). The shape scale and hyperball run replicated on the gathered leaves,
+    as on the replicated path. Other leaves, and meshes the packed layout does not cover, take the replicated path.
+    The state is ``ScaleByMuonState`` either way, so checkpoints restore across the two."""
     if dense_orthogonalization not in ("replicated", "packed"):
         raise ValueError(f"Unknown dense_orthogonalization={dense_orthogonalization!r}")
     muon_transform = _grug_scale_with_muon(
@@ -194,24 +193,14 @@ def scale_with_grug_muonh(
             out_momentum[i] = buf
             directions.append(momentum * buf + g if nesterov else buf)
 
+        gathered = packed_directions(plan, directions, steps=steps, eps=muon_eps, coefficient_type=coefficient_type)
+        # grugmuon.py's cast back to the direction's dtype and shape scale, then June's hyperball on the whole
+        # replicated leaves, exactly as the replicated path runs them.
+        muon_updates = [u.astype(directions[j].dtype) * shape_scale(u.shape[-2:]) for j, u in enumerate(gathered)]
         packed_params = [p_leaves[i] for i in packed]
-        gathered = packed_directions(
-            plan,
-            directions,
-            packed_params,
-            learning_rate,
-            steps=steps,
-            eps=muon_eps,
-            coefficient_type=coefficient_type,
-        )
-        for i, param, (u, norms) in zip(packed, packed_params, gathered, strict=True):
-            # grugmuon.py's shape scale, in f32, then June's hyperball with the owner's norms.
-            u = u.astype(param.dtype) * shape_scale(param.shape[-2:])
-            if param.ndim == 2:
-                pn, un, npn = (norms[k] for k in range(3))
-            else:
-                pn, un, npn = (norms[:, k, None, None] for k in range(3))
-            out_updates[i] = hyperball_delta(param, u, pn, un, npn, learning_rate)
+        hyperball = _scale_invariant_hyperball_updates(packed_params, muon_updates, learning_rate)
+        for i, update in zip(packed, hyperball, strict=True):
+            out_updates[i] = update
         return treedef.unflatten(out_updates), ScaleByMuonState(momentum_buffer=treedef.unflatten(out_momentum))
 
     return optax.GradientTransformation(init_fn, update_fn)

@@ -21,20 +21,24 @@ Gathering the owner's inputs. With ``zero=True`` (ZeRO-dense) the momentum of ea
 the spread axes along the matrix's long dimension (logical shape unchanged, so checkpoints restore across the two
 layouts), the momentum and Nesterov arithmetic run on that slab, and one bf16 (16-bit) all-to-all hands each owner its
 matrices. With ``zero=False`` the momentum stays replicated and each owner picks its matrices out of the replicated
-directions with a per-device slot table (``lax.switch`` + ``dynamic_index_in_dim``): no replicated concatenation of the
-group is built in either case.
+directions with a per-device slot table (clamped ``dynamic_index_in_dim`` per leaf, chosen with ``lax.select_n``, so
+no runtime ``conditional`` and no host sync): no replicated concatenation of the group is built in either case.
 
-Hyperball. The owner also computes, per matrix, the three norms of June's scale-invariant hyperball step (parameter,
-update, and updated parameter; ``optimizer._scale_invariant_hyperball_updates``) and sends them, bitcast to 16 bits,
-with its Newton-Schulz output in the same gather. Every device then forms the f32 parameter delta of each leaf with one
-elementwise pass from the gathered direction and norms. The f32 parameters are replicated, so this last pass stays
-replicated; gathering the f32 delta instead would double the bytes.
+Hyperball. Only the bf16 Newton-Schulz output travels. Every device then runs the shape scale and June's
+scale-invariant hyperball step (``optimizer._scale_invariant_hyperball_updates``) on the whole gathered leaves, as the
+replicated path does, against the replicated f32 parameters. This tail stays replicated: sharding it over the owners
+would move its per-matrix norms onto the owner's slot stack or into a cross-device reduction, a further change of
+reduction order against the replicated path (see Numerics).
 
 Numerics: every step repeats the replicated path's arithmetic on the same values: the momentum and Nesterov
-expressions elementwise, the same Newton-Schulz body per matrix, the same hyperball expressions. On CPU the momentum
-and each matrix's Newton-Schulz output are bitwise equal to the replicated path's. The hyperball's norms reduce in an
-order XLA picks per program (batch count, layout of the producer), so they can differ in the last bit, which the
-hyperball's ``new / |new| * |param| - param`` turns into a difference of an ulp or two of the parameter in the delta.
+expressions elementwise, the same Newton-Schulz body per matrix, the same hyperball expressions on the same leaves. On
+CPU the momentum is bitwise the replicated path's. Newton-Schulz is bitwise per matrix when its input's Frobenius
+normalization is exact (small-integer tests); otherwise XLA picks the normalization's reduction order per program
+(batch count, the producer's fusion), and one flipped bf16 bit grows through the iterations: the replicated
+reference's own result then depends on how its program fuses, by up to a few percent on thin (8 x 128) matrices,
+about 1e-5 on the others. The hyperball's norms likewise reduce in an order XLA picks from the layout and fusion of
+their producer (the replicated path reads a tall matrix's update through Newton-Schulz's final transpose), which can
+move a tall 3-D leaf's update by an ulp or two of its parameter; on the June test tree every update is bitwise.
 """
 
 import dataclasses
@@ -302,36 +306,20 @@ def shape_scale(shape: tuple[int, int]):
     return jnp.sqrt(jnp.maximum(1, fan_out / fan_in))
 
 
-def _hyperball_norms(param: jax.Array, update: jax.Array, learning_rate) -> jax.Array:
-    """[K, 3] per-matrix (param norm, update norm, updated param norm) of June's hyperball on a [K, m, n] stack, as
-    ``_scale_invariant_hyperball_updates`` computes them for a 3-D leaf."""
-    axes = (1, 2)
-    param_norm = jnp.sqrt(jnp.sum(jnp.square(param), axis=axes, keepdims=True))
-    update_norm = jnp.sqrt(jnp.sum(jnp.square(update), axis=axes, keepdims=True))
-    new_param = param - learning_rate * update * param_norm / jnp.maximum(update_norm, 1e-10)
-    new_param_norm = jnp.sqrt(jnp.sum(jnp.square(new_param), axis=axes, keepdims=True))
-    return jnp.concatenate([param_norm, update_norm, new_param_norm], axis=-1)[:, 0, :]
-
-
-def hyperball_delta(param, update, param_norm, update_norm, new_param_norm, learning_rate):
-    """June's hyperball parameter delta from precomputed norms, as ``_scale_invariant_hyperball_updates`` writes it."""
-    new_param = param - learning_rate * update * param_norm / jnp.maximum(update_norm, 1e-10)
-    return new_param / jnp.maximum(new_param_norm, 1e-10) * param_norm - param
-
-
 def _pick_slots(arrays: Sequence[jax.Array], branch: jax.Array, layer: jax.Array, shape) -> jax.Array:
     """[K, m, n]: for each slot ``j``, matrix ``layer[j]`` of ``arrays[branch[j] - 1]`` (zeros for ``branch[j] == 0``).
-    Reads each slot straight from the (replicated) leaves, so no concatenation of the group is built."""
+    Reads each slot straight from the (replicated) leaves, so no concatenation of the group is built. The choice of
+    leaf is an elementwise ``select_n`` over every leaf's (clamped) matrix, not a ``switch``: the branch index depends
+    on the device, so a ``switch`` would compile to a runtime ``conditional``, which on GPU syncs the host."""
     dtype = arrays[0].dtype
 
-    def pick(i):
-        a = arrays[i]
-        if a.ndim == 2:
-            return lambda layer: a
-        return lambda layer: jax.lax.dynamic_index_in_dim(a, layer, 0, keepdims=False)
+    def candidates(j):
+        out = [jnp.zeros(shape, dtype)]
+        for a in arrays:
+            out.append(a if a.ndim == 2 else jax.lax.dynamic_index_in_dim(a, layer[j], 0, keepdims=False))
+        return out
 
-    branches = [lambda layer: jnp.zeros(shape, dtype)] + [pick(i) for i in range(len(arrays))]
-    return jnp.stack([jax.lax.switch(branch[j], branches, layer[j]) for j in range(branch.shape[0])])
+    return jnp.stack([jax.lax.select_n(branch[j], *candidates(j)) for j in range(branch.shape[0])])
 
 
 def _u16(x: jax.Array) -> jax.Array:
@@ -348,23 +336,20 @@ def _all_gather(x: jax.Array, axes: tuple[str, ...]) -> jax.Array:
 def packed_directions(
     plan: PackedPlan,
     directions: Sequence[jax.Array],
-    params: Sequence[jax.Array],
-    learning_rate,
     *,
     steps: int,
     eps: float,
     coefficient_type: CoefficientType,
-) -> list[tuple[jax.Array, jax.Array]]:
-    """Per packed leaf: (bf16 Newton-Schulz output, f32 [count, 3] hyperball norms), replicated.
+) -> list[jax.Array]:
+    """Per packed leaf: its bf16 Newton-Schulz output, replicated.
 
     ``directions`` are the Nesterov directions of the packed leaves, slab-sharded (``plan.slab_spec``) when
-    ``plan.zero`` and replicated otherwise; ``params`` are replicated. Each owner computes its matrices' hyperball
-    norms (``_hyperball_norms``), which travel with its Newton-Schulz output."""
+    ``plan.zero`` and replicated otherwise."""
     layout = plan.layout
     axes, local_axes = layout.axes, layout.local_axes
     group_tables = [layout.leaf_tables(g) for g in layout.groups]
 
-    def body(directions, params, learning_rate):
+    def body(directions):
         d = jax.lax.axis_index(axes if len(axes) > 1 else axes[0])
         main_parts, rest_parts = [], []
         # Under intra_node both parts share one buffer, in the order ``_unpack`` reads them.
@@ -376,15 +361,11 @@ def packed_directions(
                 x = _received_slots(layout, g, g_dirs)
             else:
                 x = _pick_slots(g_dirs, branch, layer, g.shape)
-            # The barriers keep the norms below from fusing into their producers (the last Newton-Schulz iteration,
-            # the slot picks), which changes their reduction order.
-            u = jax.lax.optimization_barrier(jax.vmap(lambda m: _newton_schulz(m, steps, eps, coefficient_type))(x))
-            p = jax.lax.optimization_barrier(_pick_slots([params[i] for i in g.leaves], branch, layer, g.shape))
-            pieces = [_u16(u), _u16(_hyperball_norms(p, u.astype(p.dtype) * shape_scale(g.shape), learning_rate))]
+            u = _u16(jax.vmap(lambda m: _newton_schulz(m, steps, eps, coefficient_type))(x))
             if g.k_main:
-                main_target += [x[: g.k_main].reshape(-1) for x in pieces]
+                main_target.append(u[: g.k_main].reshape(-1))
             if g.k_rest:
-                rest_parts += [x[g.k_main :].reshape(-1) for x in pieces]
+                rest_parts.append(u[g.k_main :].reshape(-1))
         main = _all_gather(jnp.concatenate(main_parts), axes) if main_parts else None
         rest = _all_gather(jnp.concatenate(rest_parts), local_axes) if rest_parts else None
         return main, rest
@@ -392,15 +373,14 @@ def packed_directions(
     in_dir_specs = [plan.slab_spec(x.shape) if plan.zero else P() for x in directions]
     # The dense leaves name only size-1 axes (``make_plan``), so these reshards move no data.
     directions = [reshard(x, spec) for x, spec in zip(directions, in_dir_specs, strict=True)]
-    params = [reshard(x, P()) for x in params]
     main, rest = jax.shard_map(
         body,
-        in_specs=(in_dir_specs, [P()] * len(params), P()),
+        in_specs=(in_dir_specs,),
         out_specs=(P(), P()),
         axis_names=set(jax.sharding.get_abstract_mesh().axis_names),
         # The node-local gathers' results are the same on every node, which the varying-axes check cannot see.
         check_vma=False,
-    )(list(directions), list(params), learning_rate)
+    )(list(directions))
     return _unpack(layout, main, rest, [x.shape for x in directions])
 
 
@@ -429,8 +409,8 @@ def _received_slots(layout: PackedLayout, g: GroupLayout, slabs: Sequence[jax.Ar
     return jnp.transpose(recv, (1, 0, 2, 3)).reshape(g.slots, m, n)
 
 
-def _unpack(layout: PackedLayout, main, rest, shapes) -> list[tuple[jax.Array, jax.Array]]:
-    """Split the gathered buffers back into (bf16 direction, f32 norms) per packed leaf."""
+def _unpack(layout: PackedLayout, main, rest, shapes) -> list[jax.Array]:
+    """Split the gathered buffers back into the bf16 direction of each packed leaf."""
     main_name = "rest" if layout.axes == layout.local_axes else "main"
     buffers = {"main": main, "rest": rest}
     offsets = {"main": 0, "rest": 0}
@@ -444,18 +424,13 @@ def _unpack(layout: PackedLayout, main, rest, shapes) -> list[tuple[jax.Array, j
 
     out: list[Any] = [None] * len(shapes)
     for g in layout.groups:
-        u_parts, norm_parts = [], []
-        for name, k in ((main_name, g.k_main), ("rest", g.k_rest)):
-            if k:
-                u_parts.append(take(name, k, g.shape))
-                norm_parts.append(take(name, k, (6,)))
+        u_parts = [take(name, k, g.shape) for name, k in ((main_name, g.k_main), ("rest", g.k_rest)) if k]
         u_all = jax.lax.bitcast_convert_type(jnp.concatenate(u_parts)[: g.n], jnp.bfloat16)
-        n_all = jax.lax.bitcast_convert_type(jnp.concatenate(norm_parts)[: g.n].reshape(g.n, 3, 2), jnp.float32)
         start = 0
         for leaf, count in zip(g.leaves, g.counts, strict=True):
-            u, nm = u_all[start : start + count], n_all[start : start + count]
+            u = u_all[start : start + count]
             start += count
-            out[leaf] = (u[0], nm[0]) if len(shapes[leaf]) == 2 else (u, nm)
+            out[leaf] = u[0] if len(shapes[leaf]) == 2 else u
     return out
 
 
@@ -465,7 +440,6 @@ __all__ = [
     "PackedLayout",
     "PackedPlan",
     "PackedScope",
-    "hyperball_delta",
     "make_plan",
     "packed_directions",
     "plan_layout",
