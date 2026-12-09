@@ -6,7 +6,10 @@ which dispatches step N+1 before it checks and logs step N."""
 
 import collections
 import concurrent.futures
+import contextlib
 import dataclasses
+import json
+import os
 import re
 
 import equinox as eqx
@@ -30,6 +33,7 @@ from levanter.utils.logging import LoadingTimeTrackerIterator
 from experiments.amd.june_67b_a2b import model as amd
 from experiments.amd.june_67b_a2b import train
 from experiments.amd.june_67b_a2b.parallel import mark_batch_reduced
+from experiments.june_tpu_67b_a2b.checkpointing import restore_grug_state_from_checkpoint
 from experiments.june_tpu_67b_a2b.moe.model import GrugModelConfig
 
 CONFIG = GrugModelConfig(
@@ -507,74 +511,289 @@ def test_in_kernel_expert_gradient_sums_match_the_scan_sums(accumulation_runs, m
     assert losses == baseline.losses
 
 
-def _fused_gate_up(params):
-    """``params`` (split expert gate/up) in the ``MARIN_W13_PARAM`` layout: one ``w_gate_up`` leaf, gate columns
-    first."""
-    expert_mlp = params.stacked_blocks.stacked.mlp.expert_mlp
+# MARIN_W13_PARAM: the expert gate|up weights as one leaf of the compute layout only (model.w13_compute_layout).
+
+
+@contextlib.contextmanager
+def _w13(on: bool, *, in_kernel: bool = False):
+    """``MARIN_W13_PARAM`` on or off and, with ``in_kernel``, the in-kernel expert sums in their XLA reference form;
+    both read at trace time. A context manager rather than ``monkeypatch``, so the MuonH checks can use it in their
+    own interpreter (``test_muonh.py``)."""
+    saved_env, saved_gemm = os.environ.get(amd.W13_PARAM_ENV), flydsl_expert.expert_gemm
+    os.environ[amd.W13_PARAM_ENV] = "1" if on else "0"
+    if in_kernel:
+        flydsl_expert.expert_gemm = lambda: "reference"
+    try:
+        yield
+    finally:
+        flydsl_expert.expert_gemm = saved_gemm
+        if saved_env is None:
+            os.environ.pop(amd.W13_PARAM_ENV, None)
+        else:
+            os.environ[amd.W13_PARAM_ENV] = saved_env
+
+
+@dataclasses.dataclass
+class W13Run:
+    states: list  # (params, opt_state, ema_params) after each step, on the host.
+    losses: list[float]
+    hyperparams: list[dict]
+    compute: list  # The compute copy after each step, on the host.
+
+
+def _w13_run(
+    optimizer, *, w13: bool, zero1: bool, microbatches: int = 2, ema_beta=None, in_kernel=False, steps=2
+) -> W13Run:
+    """``steps`` train steps on ``ACCUMULATION_CONFIG`` in mixed precision with ``MARIN_W13_PARAM`` on or off, on the
+    accumulation mesh (four devices, set up by the caller)."""
+    with _w13(w13, in_kernel=in_kernel), jax.set_mesh(_accumulation_mesh()):
+        state = jax.jit(
+            lambda k: train.initial_state(
+                ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=ema_beta, zero1=zero1
+            )
+        )(jax.random.key(0))
+        if in_kernel:
+            assert train._in_kernel_expert_sums()
+        step = train._make_train_step(
+            optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=ema_beta, microbatches=microbatches, zero1=zero1
+        )
+        run = W13Run([], [], [], [])
+        for _ in range(steps):
+            state, metrics, _ = step(state, PADDED_BATCH)
+            run.states.append(jax.tree.map(np.asarray, (state.params, state.opt_state, state.ema_params)))
+            run.losses.append(float(metrics["train/loss"]))
+            run.hyperparams.append(jax.tree.map(np.asarray, metrics[train._OPTIMIZER_HYPERPARAMS_KEY]))
+            run.compute.append(jax.tree.map(np.asarray, state.compute_params))
+    return run
+
+
+def _host_fused_gate_up(tree):
+    """``tree`` (split expert gate/up, on the host) in the ``MARIN_W13_PARAM`` compute layout: one ``w_gate_up`` leaf,
+    gate columns first."""
+    expert_mlp = tree.stacked_blocks.stacked.mlp.expert_mlp
     fused = dataclasses.replace(
         expert_mlp, w_gate=None, w_up=None, w_gate_up=np.concatenate([expert_mlp.w_gate, expert_mlp.w_up], axis=-1)
     )
-    return eqx.tree_at(lambda t: t.stacked_blocks.stacked.mlp.expert_mlp, params, fused)
+    return eqx.tree_at(lambda t: t.stacked_blocks.stacked.mlp.expert_mlp, tree, fused, is_leaf=lambda x: x is None)
 
 
-def _fused_run(monkeypatch, *, zero1: bool, optimizer, steps: int):
-    monkeypatch.setenv(amd.W13_PARAM_ENV, "1")
-    with jax.set_mesh(_accumulation_mesh()):
-        state = jax.jit(
-            lambda k: train.initial_state(
-                ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=zero1
-            )
-        )(jax.random.key(0))
-        assert state.params.stacked_blocks.stacked.mlp.expert_mlp.w_gate is None
-        train_step = train._make_train_step(
-            optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=zero1
-        )
-        states, losses = [], []
-        for _ in range(steps):
-            state, metrics, _ = train_step(state, PADDED_BATCH)
-            states.append(jax.tree.map(np.asarray, state.params))
-            losses.append(float(metrics["train/loss"]))
-    return states, losses
+def _assert_trees_equal(got, want) -> None:
+    assert jax.tree.structure(got) == jax.tree.structure(want)
+    for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b), err_msg=jax.tree_util.keystr(path))
+
+
+def assert_w13_matches_split(optimizer_factory, **kwargs) -> None:
+    """With ``MARIN_W13_PARAM=1`` the steps match the split run bit for bit: losses, parameters, optimizer state (and
+    its key paths), EMA and the optimizer's hyperparameters; the compute copy is the split one's, fused."""
+    split = _w13_run(optimizer_factory(), w13=False, **kwargs)
+    fused = _w13_run(optimizer_factory(), w13=True, **kwargs)
+    assert fused.losses == split.losses
+    for got, want in zip(fused.states, split.states, strict=True):
+        _assert_trees_equal(got, want)
+    for got, want in zip(fused.hyperparams, split.hyperparams, strict=True):
+        _assert_trees_equal(got, want)
+    for got, want in zip(fused.compute, split.compute, strict=True):
+        assert got.stacked_blocks.stacked.mlp.expert_mlp.w_gate is None
+        _assert_trees_equal(got, _host_fused_gate_up(want))
+
+
+def _adamw_clip():
+    return AdamConfig(learning_rate=1e-2, warmup=0.0, max_grad_norm=1e-3).build(10)
 
 
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize(("zero1", "in_kernel"), [(False, False), (True, False), (False, True), (True, True)])
-def test_fused_expert_gate_up_parameter_trains_like_the_split_one(accumulation_runs, monkeypatch, zero1, in_kernel):
-    """Fork overlay: ``MARIN_W13_PARAM=1`` starts from the split weights side by side and, with an optimizer that
-    works per element, takes the same two steps bit for bit: with ZeRO-1 and with the in-kernel expert sums (their
-    XLA reference form on CPU, accumulating one fused array)."""
+def test_w13_compute_layout_trains_like_the_split_one(accumulation_runs, zero1, in_kernel):
+    """Fork overlay: ``MARIN_W13_PARAM=1`` fuses the expert gate|up weights in the compute copy, the ZeRO-1 gathers
+    and the compute gradients only; the parameters and optimizer state stay split, and two steps match the split run
+    bit for bit: with ZeRO-1 and with the in-kernel expert sums (their XLA reference form on CPU, accumulating one
+    fused array)."""
     (baseline,) = accumulation_runs((2, zero1, MIXED_POLICY))
-    if in_kernel:
-        monkeypatch.setattr(flydsl_expert, "expert_gemm", lambda: "reference")
-    states, losses = _fused_run(monkeypatch, zero1=zero1, optimizer=OPTIMIZER, steps=len(baseline.states))
-    assert losses == baseline.losses
-    for got, want in zip(states, baseline.states, strict=True):
-        want = _fused_gate_up(want.params)
-        assert jax.tree.structure(got) == jax.tree.structure(want)
-        for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want), strict=True):
-            np.testing.assert_array_equal(a, b, err_msg=jax.tree_util.keystr(path))
+    with use_test_devices(4):
+        run = _w13_run(OPTIMIZER, w13=True, zero1=zero1, in_kernel=in_kernel, steps=len(baseline.states))
+    assert run.losses == baseline.losses
+    for (params, opt_state, _), compute, want in zip(run.states, run.compute, baseline.states, strict=True):
+        _assert_trees_equal(params, want.params)
+        _assert_trees_equal(opt_state, want.opt_state)
+        _assert_trees_equal(compute, _host_fused_gate_up(want.compute_params))
 
 
 @pytest.mark.timeout(600)
-def test_fused_expert_gate_up_moves_the_global_norm_clip_by_rounding_only(monkeypatch):
-    """With Adam's global-norm clip the gradient norm sums one leaf where it summed two: the clip scale, and with it
-    every update, can move by float32 rounding, no more."""
-    optimizer = AdamConfig(learning_rate=1e-2, warmup=0.0, max_grad_norm=1e-3).build(10)
+@pytest.mark.parametrize(("zero1", "ema_beta"), [(False, 0.9), (True, None)])
+def test_w13_compute_layout_keeps_the_global_norm_clip_exact(zero1, ema_beta):
+    """With Adam's global-norm clip (and the EMA) too: the clip sums the split leaves, as without the fused layout."""
     with use_test_devices(4):
-        with jax.set_mesh(_accumulation_mesh()):
-            monkeypatch.delenv(amd.W13_PARAM_ENV, raising=False)
+        assert_w13_matches_split(_adamw_clip, zero1=zero1, ema_beta=ema_beta)
+
+
+@pytest.mark.timeout(600)
+def test_w13_compute_layout_with_one_microbatch():
+    """With one microbatch (no ZeRO-1) the gradients come straight from differentiating the fused compute copy."""
+    with use_test_devices(4):
+        assert_w13_matches_split(_adamw_clip, zero1=False, microbatches=1, ema_beta=0.9)
+
+
+def test_w13_compute_layout_leaves_the_parameter_tree_split():
+    """The parameters, optimizer state and EMA have the split run's key paths (``...expert_mlp.w_gate`` and
+    ``.w_up``), so checkpoints and optimizers see no change; only the compute copy holds ``w_gate_up``."""
+
+    def paths(tree):
+        return [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(tree)]
+
+    shapes = {}
+    with use_test_devices(4):
+        for on in (False, True):
+            with _w13(on), jax.set_mesh(_accumulation_mesh()):
+                shapes[on] = jax.eval_shape(
+                    lambda k: train.initial_state(
+                        ACCUMULATION_CONFIG, optimizer=_adamw_clip(), mp=MIXED_POLICY, key=k, ema_beta=0.9, zero1=True
+                    ),
+                    jax.random.key(0),
+                )
+    split, fused = shapes[False], shapes[True]
+    for tree in ("params", "opt_state", "ema_params"):
+        got = paths(getattr(fused, tree))
+        assert got == paths(getattr(split, tree)), tree
+        assert any(p.endswith(".expert_mlp.w_gate") for p in got) and any(p.endswith(".expert_mlp.w_up") for p in got)
+        assert not any("w_gate_up" in p for p in got), tree
+    assert train._optimizer_hyperparams(fused.opt_state).keys() == train._optimizer_hyperparams(split.opt_state).keys()
+    compute = fused.compute_params.stacked_blocks.stacked.mlp.expert_mlp
+    want = split.compute_params.stacked_blocks.stacked.mlp.expert_mlp
+    assert compute.w_gate is None and compute.w_up is None
+    assert compute.w_gate_up.shape == (*want.w_gate.shape[:-1], 2 * want.w_gate.shape[-1])
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize(("save_w13", "restore_w13"), [(True, False), (False, True)])
+def test_w13_checkpoints_resume_with_the_flag_on_or_off(accumulation_runs, tmp_path, save_w13, restore_w13):
+    """A checkpoint holds the split parameter tree whatever the flag: one written with ``MARIN_W13_PARAM`` on
+    restores with it off and the other way round, through ``_checkpointed`` and June's restore, and the next step
+    matches an uninterrupted run bit for bit. The restored compute copy is the restore side's layout of the cast."""
+    (baseline,) = accumulation_runs((2, True, MIXED_POLICY))
+    mesh = _accumulation_mesh()
+    with use_test_devices(4):
+        with _w13(save_w13), jax.set_mesh(mesh):
             state = jax.jit(
                 lambda k: train.initial_state(
-                    ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=True
+                    ACCUMULATION_CONFIG, optimizer=OPTIMIZER, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=True
                 )
             )(jax.random.key(0))
             step = train._make_train_step(
-                optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=True
+                OPTIMIZER, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=True
             )
-            state, metrics, _ = step(state, PADDED_BATCH)
-            want_params, want_loss = jax.tree.map(np.asarray, state.params), float(metrics["train/loss"])
-        (got,), (loss,) = _fused_run(monkeypatch, zero1=True, optimizer=optimizer, steps=1)
-    assert loss == want_loss
-    want = _fused_gate_up(want_params)
-    for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want), strict=True):
-        np.testing.assert_allclose(a, b, rtol=4 * np.finfo(np.float32).eps, atol=0, err_msg=jax.tree_util.keystr(path))
+            state, _, _ = step(state, PADDED_BATCH)
+            save_checkpoint(train._checkpointed(state), step=1, checkpoint_path=str(tmp_path / "step-1"))
+        # The tensorstore arrays: June's split gate and up keys, as without the flag.
+        manifest = json.loads((tmp_path / "step-1" / "manifest.json").read_text())
+        written = [a["path"] for a in manifest["arrays"] if "expert_mlp" in a["path"]]
+        for tree in ("params", "opt_state/0/trace"):
+            for name in ("w_gate", "w_up", "w_down"):
+                assert f"{tree}/stacked_blocks/stacked/mlp/expert_mlp/{name}" in written, written
+        assert not any("w_gate_up" in path for path in written), written
+
+        with _w13(restore_w13), jax.set_mesh(mesh):
+            initial = jax.jit(
+                lambda k: train.initial_state(
+                    ACCUMULATION_CONFIG, optimizer=OPTIMIZER, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=True
+                )
+            )(jax.random.key(0))
+            shardings = train.compute_shardings(initial)
+            restored = restore_grug_state_from_checkpoint(
+                train._checkpointed(initial),
+                checkpoint_search_paths=[str(tmp_path)],
+                load_checkpoint_setting=True,
+                mesh=mesh,
+                allow_partial=False,
+            )
+            assert int(restored.step) == 1
+            restored = train.rebuilt_compute_params(restored, MIXED_POLICY, shardings)
+            assert _specs(restored.compute_params) == _specs(initial.compute_params)
+            cast = jax.tree.map(lambda x: np.asarray(x).astype(jnp.bfloat16), restored.params)
+            want_compute = _host_fused_gate_up(cast) if restore_w13 else cast
+            _assert_trees_equal(jax.tree.map(np.asarray, restored.compute_params), want_compute)
+            step = train._make_train_step(
+                OPTIMIZER, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=True
+            )
+            resumed, metrics, _ = step(restored, PADDED_BATCH)
+    assert float(metrics["train/loss"]) == baseline.losses[1]
+    _assert_trees_equal(jax.tree.map(np.asarray, resumed.params), baseline.states[1].params)
+    _assert_trees_equal(jax.tree.map(np.asarray, resumed.opt_state), baseline.states[1].opt_state)
+
+
+def _top_level_ops(hlo: str, kinds: tuple[str, ...]) -> collections.Counter:
+    """The ``kinds`` ops outside fusion computations of a compiled CPU module, counted by (kind, per-device result
+    dims, result bytes)."""
+    out, fused = collections.Counter(), False
+    for line in hlo.splitlines():
+        if line and not line.startswith(" "):
+            header = re.match(r"(?:ENTRY )?%?([\w.\-]+) ", line)
+            fused = bool(header) and "fused" in header.group(1)
+            continue
+        m = re.match(r"\s*(?:ROOT )?%?[\w.\-]+ = (\w+)\[([\d,]*)\]\S* ([\w\-]+)\(", line)
+        if fused or not m or m.group(3) not in kinds:
+            continue
+        dims = tuple(int(d) for d in m.group(2).split(",") if d)
+        itemsize = {"f32": 4, "bf16": 2, "s32": 4, "u32": 4, "pred": 1}.get(m.group(1), 4)
+        out[(m.group(3), dims, int(np.prod(dims)) * itemsize)] += 1
+    return out
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("zero1", [False, True])
+def test_w13_compute_layout_adds_no_stacked_copies_and_gathers_one_fused_shard(zero1):
+    """HLO guard. Against the split step, the fused step adds no top-level (unfused) concatenate or slice of a
+    layer-stacked array (the gradient's split into halves and the compute copy's concatenation fuse into their
+    neighbours) and no layer-stacked copy beyond the bytes of those it drops, and has at most its top-level copies,
+    copied bytes and temporary memory. With ZeRO-1 each layer
+    gathers one fused gate|up shard where the split step gathers two: one all-gather fewer per scanned layer (the
+    scan's body holds one layer's), the same elements."""
+    compiled = {}
+    with use_test_devices(4):
+        mesh = _accumulation_mesh()
+        for on in (False, True):
+            with _w13(on), jax.set_mesh(mesh):
+                optimizer = _adamw_clip()
+                state = jax.jit(
+                    lambda k, optimizer=optimizer: train.initial_state(
+                        ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=zero1
+                    )
+                )(jax.random.key(0))
+                step = train._make_train_step(
+                    optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=zero1
+                )
+                compiled[on] = step.lower(state, PADDED_BATCH).compile(compiler_options=NO_COMBINERS)
+    split, fused = compiled[False], compiled[True]
+    split_hlo, fused_hlo = split.as_text(), fused.as_text()
+
+    def stacked(ops):
+        return collections.Counter({op: n for op, n in ops.items() if op[1][:1] == (ACCUMULATION_CONFIG.num_layers,)})
+
+    split_ops = _top_level_ops(split_hlo, ("copy", "concatenate", "slice"))
+    fused_ops = _top_level_ops(fused_hlo, ("copy", "concatenate", "slice"))
+    # With ZeRO-1 the fused gate|up gradient sum's copy ([L, S, E, D, 2I]) replaces the gate's and the up's.
+    added, removed = stacked(fused_ops) - stacked(split_ops), stacked(split_ops) - stacked(fused_ops)
+    assert all(kind == "copy" for kind, _, _ in added), added
+    assert sum(n * op[2] for op, n in added.items()) <= sum(n * op[2] for op, n in removed.items()), (added, removed)
+    split_copies = {op: n for op, n in split_ops.items() if op[0] == "copy"}
+    fused_copies = {op: n for op, n in fused_ops.items() if op[0] == "copy"}
+    assert sum(fused_copies.values()) <= sum(split_copies.values())
+    assert sum(n * op[2] for op, n in fused_copies.items()) <= sum(n * op[2] for op, n in split_copies.items())
+    assert fused.memory_analysis().temp_size_in_bytes <= split.memory_analysis().temp_size_in_bytes
+
+    if zero1:
+
+        def gathers(hlo):
+            return collections.Counter(
+                c.elements for c in _replica_collectives(hlo, mesh) if c.kind == "all-gather" and c.in_loop
+            )
+
+        split_gathers, fused_gathers = gathers(split_hlo), gathers(fused_hlo)
+        # The fused step's state (the last one set up): one layer of its compute copy's w_gate_up, on one device.
+        w_gate_up = state.compute_params.stacked_blocks.stacked.mlp.expert_mlp.w_gate_up
+        half = int(np.prod(w_gate_up.sharding.shard_shape(w_gate_up.shape)[1:])) // 2
+        # The gate and up shards' two gathers of one layer's half become one of both halves.
+        assert split_gathers - fused_gathers == collections.Counter({half: 2}), (split_gathers, fused_gathers)
+        assert fused_gathers - split_gathers == collections.Counter({2 * half: 1}), (split_gathers, fused_gathers)
+        assert sum(fused_gathers.values()) == sum(split_gathers.values()) - 1
+        assert sum(k * n for k, n in fused_gathers.items()) == sum(k * n for k, n in split_gathers.items())

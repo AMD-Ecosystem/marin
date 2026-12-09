@@ -68,7 +68,13 @@ from levanter.utils.hf_utils import byte_length_of_token
 from levanter.utils.jax_utils import parameter_count
 from levanter.utils.logging import LoadingTimeTrackerIterator
 
-from experiments.amd.june_67b_a2b.model import LossTerms, Transformer, summarize_loss_metrics
+from experiments.amd.june_67b_a2b.model import (
+    LossTerms,
+    Transformer,
+    summarize_loss_metrics,
+    w13_compute_layout,
+    w13_param_layout,
+)
 from experiments.amd.june_67b_a2b.parallel import (
     LayerRouting,
     batch_reduced_spec,
@@ -165,7 +171,9 @@ class GrugRunConfig:
 @dataclass(frozen=True)
 class GrugTrainState:
     """June's train state plus ``compute_params``, the compute-dtype copy of the parameters that the step
-    differentiates. Checkpoints leave the copy out (``_checkpointed``), so they hold June's state.
+    differentiates. Checkpoints leave the copy out (``_checkpointed``), so they hold June's state. The copy is in the
+    compute layout (``model.w13_compute_layout``: with ``MARIN_W13_PARAM=1`` one fused expert gate|up leaf); the
+    parameters, optimizer state and EMA keep June's layout.
 
     With ``zero1`` the copy's expert weights are those the step that returned it ran with, not the updated ones: the
     next step gathers the updated ones into it before reading them. Anything else that reads the copy first must
@@ -202,9 +210,10 @@ def initial_state(
     zero1: bool,
 ) -> GrugTrainState:
     """The step-0 state; with ``zero1`` the expert weights' parameters, optimizer state and EMA are sharded over the
-    replicas, and the compute copy keeps the model's sharding."""
+    replicas, and the compute copy keeps the model's sharding. The compute copy is in the compute layout
+    (``w13_compute_layout``), the rest in the parameters'."""
     params = mp.cast_to_param(Transformer.init(model_config, key=key))
-    compute_params = mp.cast_to_compute(params)
+    compute_params = w13_compute_layout(mp.cast_to_compute(params))
     if zero1:
         params = zero1_sharded(params)
     return GrugTrainState(
@@ -226,8 +235,11 @@ def compute_shardings(state: GrugTrainState) -> Transformer:
 
 def rebuilt_compute_params(state: GrugTrainState, mp: jmp.Policy, shardings: Transformer) -> GrugTrainState:
     """``state`` with its compute copy cast from its parameters, in ``shardings`` (``compute_shardings``): for a
-    restored state, whose checkpoint has no copy. With ``zero1`` this all-gathers the expert weights."""
-    compute_params = jax.jit(lambda p: jax.tree.map(reshard, mp.cast_to_compute(p), shardings))(state.params)
+    restored state, whose checkpoint has no copy. With ``zero1`` this all-gathers the expert weights. The copy is in
+    the compute layout (``w13_compute_layout``), as ``shardings`` is."""
+    compute_params = jax.jit(lambda p: jax.tree.map(reshard, w13_compute_layout(mp.cast_to_compute(p)), shardings))(
+        state.params
+    )
     return dataclasses.replace(state, compute_params=compute_params)
 
 
@@ -299,10 +311,13 @@ def _make_train_step(
                 qb_compute_params,
                 batch,
                 microbatches,
-                grad_shardings=qb_params,
+                # Only the shardings are read: the compute layout's concatenation is dead code.
+                grad_shardings=w13_compute_layout(qb_params),
                 gather_sources=qb_params if zero1 else None,
             )
-        grads = mp.cast_to_param(compute_grads)
+        # Back in the parameters' layout (MARIN_W13_PARAM: the gate and up halves of w_gate_up), sliced before the
+        # cast, which is elementwise: the optimizer, its state and the EMA see the split leaves.
+        grads = mp.cast_to_param(w13_param_layout(compute_grads))
         # The loss's finiteness is checked on the host from this flag, fetched with the other metrics.
         metrics = {"train/loss": loss, _LOSS_FINITE_KEY: jnp.isfinite(loss), **summarized_metrics}
         updates, opt_state = optimizer.update(grads, state.opt_state, qb_params)
@@ -341,7 +356,7 @@ def _make_train_step(
                 model_tree_type=type(state.params),
             )
 
-        compute_params = mp.cast_to_compute(params)
+        compute_params = w13_compute_layout(mp.cast_to_compute(params))
         if gathered_blocks is not None:
             # The buffers the first microbatch gathered into: the next step gathers the updated expert weights from
             # their ZeRO-1 shard into them again, so none are gathered here.
@@ -448,7 +463,8 @@ def _grads_into_sums(fn, primals: tuple, sums, expert_sums: tuple | None = None,
 
 
 _EXPERT_WEIGHTS = ("w_gate", "w_up", "w_down")
-# With MARIN_W13_PARAM=1 (model.w13_param) the gate and up weights are one leaf.
+# With MARIN_W13_PARAM=1 (model.w13_param) the gate and up weights are one leaf of the compute trees (the compute copy,
+# its gradients and sums); the parameters keep them split.
 _FUSED_EXPERT_WEIGHTS = ("w_gate_up", "w_down")
 
 
@@ -552,7 +568,8 @@ def _make_step_eval(mp: jmp.Policy, shardings: Transformer, rows_per_chunk: int)
 
     @jax.jit
     def evaluate(params: Transformer, pending_qb_betas: jax.Array, eval_batch) -> dict[str, jax.Array]:
-        compute = jax.tree.map(reshard, mp.cast_to_compute(_apply_qb_betas(params, pending_qb_betas)), shardings)
+        compute = mp.cast_to_compute(_apply_qb_betas(params, pending_qb_betas))
+        compute = jax.tree.map(reshard, w13_compute_layout(compute), shardings)
         return _eval_sums(compute, eval_batch, rows_per_chunk)
 
     return evaluate
@@ -662,16 +679,24 @@ def _microbatched_loss_and_grads(
     first_router_metrics = None
     gathered_blocks = None
     if gather_sources is not None:
-        gathered = jax.tree.map(is_zero1_shard, gather_sources.stacked_blocks.stacked)
+        # In the compute layout, as ``params`` (MARIN_W13_PARAM: one fused gate|up entry, gathered as one).
+        gathered = w13_compute_layout(jax.tree.map(is_zero1_shard, gather_sources.stacked_blocks.stacked))
         if not any(jax.tree.leaves(gathered)):
             raise ValueError("gather_sources needs the expert weights in their ZeRO-1 shard; none are")
         first_microbatch, first_share = jax.tree.map(lambda x: x[0], head)
         head = jax.tree.map(lambda x: x[1:], head)
         buffers = jax.tree.map(lambda p, g: p if g else None, params.stacked_blocks.stacked, gathered)
         # The shards stay unmarked: their slices are marked as they are gathered.
+        sources = gather_sources.stacked_blocks.stacked
         first_stacked = jax.tree.map(
-            lambda m, s, g: s if g else m, marked.stacked_blocks.stacked, gather_sources.stacked_blocks.stacked, gathered
+            lambda m, s, g: s if g else m, marked.stacked_blocks.stacked, w13_compute_layout(sources), gathered
         )
+        if first_stacked.mlp.expert_mlp.w_gate_up is not None and sources.mlp.expert_mlp.w_gate_up is None:
+            # MARIN_W13_PARAM: the layer scan concatenates each layer's split gate and up shards before it gathers
+            # them (``apply_gathers``), so the scan reads the sources' split entries (the fused view above is dead).
+            if not gathered.mlp.expert_mlp.w_gate_up or not gathered.mlp.expert_mlp.w_down:
+                raise ValueError("the fused gate|up gather needs every expert weight in its ZeRO-1 shard")
+            first_stacked = eqx.tree_at(lambda s: s.mlp.expert_mlp, first_stacked, sources.mlp.expert_mlp)
         first_params = eqx.tree_at(lambda t: t.stacked_blocks.stacked, marked, first_stacked)
         gather_sinks = jax.tree.map(
             lambda b: jnp.zeros(b.shape, b.dtype, out_sharding=batch_reduced_spec(jax.typeof(b).sharding.spec)),
@@ -693,9 +718,11 @@ def _microbatched_loss_and_grads(
         )
         first_cross_entropy, first_aux, first_router_metrics, gathered_blocks = first_aux_out
         first_grads, sink_grads = grads
+        # The shards' own (zero) gradients are in the sources' layout, the sinks' in the compute layout: the shards'
+        # are viewed in the latter (a dead concatenation), as the sinks' replace them.
         stacked_grads = jax.tree.map(
             lambda g, sink_grad: g if sink_grad is None else sink_grad,
-            first_grads.stacked_blocks.stacked,
+            w13_compute_layout(first_grads.stacked_blocks.stacked),
             sink_grads,
             is_leaf=lambda x: x is None,
         )
@@ -785,7 +812,8 @@ def _microbatched_loss_and_grads(
 
     def finalize(acc, g, p, target, pl, total):
         if p is None:
-            # An empty field, e.g. the split gate/up weights' when they are one leaf (MARIN_W13_PARAM).
+            # An empty field, e.g. the split gate/up weights' when they are one leaf of the compute layout
+            # (MARIN_W13_PARAM).
             return None
         if pl:
             # Already reduced in the backward, with the sum added, into the sharding of ``target``.

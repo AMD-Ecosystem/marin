@@ -26,13 +26,15 @@ Same architecture, parameters and checkpoint layout as ``experiments/june_tpu_67
 - fork overlay: ``MARIN_REMAT_SAVE_SHARED=1`` also saves those two GEMMs' outputs (``remat_save_names``);
 - fork overlay: ``MARIN_ROUTER_WGRAD_SPLIT=1`` keeps the router's weight-gradient GEMM apart from the shared expert
   gate's (``router_wgrad_split``);
-- fork overlay: ``MARIN_W13_PARAM=1`` makes the expert gate and up weights one parameter (``w13_param``);
+- fork overlay: ``MARIN_W13_PARAM=1`` gives the expert gate and up weights one leaf in the compute layout, the
+  parameters staying split (``w13_param``);
 - fork overlay: ``MARIN_LEGACY_LOGISTIC=1`` lowers ``logistic`` (sigmoid, SiLU) on ROCm as JAX did before 4905dd009162
   (``legacy_logistic``).
 
 ``Transformer.init`` raises for config values this copy does not implement.
 """
 
+import dataclasses
 import enum
 import functools
 import os
@@ -175,15 +177,73 @@ def remat_save_names() -> tuple[str, ...]:
 
 
 def w13_param() -> bool:
-    """``MARIN_W13_PARAM`` (unset or empty: off), read by ``Transformer.init`` (fork overlay): the expert gate and up
-    weights are one parameter ``expert_mlp.w_gate_up`` [E, D, 2I] with the split init's values side by side, so no step
-    concatenates them (and no remat save of the concatenation is live). Same values and math per element; the
-    parameter tree changes, so optimizers that orthogonalize per leaf (MuonH), the global-norm clip and the checkpoint
-    layout see one leaf where there were two. ``slurm_train`` refuses it."""
+    """``MARIN_W13_PARAM`` (unset or empty: off), read at trace time by the train step (fork overlay): the compute
+    layout of the expert gate and up weights. With it on, the compute-dtype copy, the ZeRO-1 gather buffers and the
+    compute gradients hold one leaf ``expert_mlp.w_gate_up`` [E, D, 2I] (gate columns first), which the up projection
+    reads as it is, so no step concatenates the two halves (and no remat save of the concatenation is live)
+    (``w13_compute_layout``). The parameter tree does not change: the float32 parameters, the optimizer state, the EMA
+    and checkpoints keep the split ``w_gate`` and ``w_up`` leaves, the gradients are sliced back into them before the
+    optimizer (``w13_param_layout``), so every optimizer, MuonH's per-half Newton-Schulz and the global-norm clip
+    included, steps exactly as without it. A run can resume with it on or off. Refused with a ``model`` axis of two or
+    more (``w13_model_axis_check``)."""
     flag = os.environ.get(W13_PARAM_ENV) or "0"
     if flag not in ("0", "1"):
         raise ValueError(f"{W13_PARAM_ENV} must be 0 or 1, got {flag!r}")
     return flag == "1"
+
+
+def w13_model_axis_check(model_axis_size: int) -> None:
+    """Raise if ``MARIN_W13_PARAM=1`` meets a ``model`` axis of two or more: that axis shards the 2I dimension, so the
+    fused layout would put the gate columns on some devices and the up columns on the others."""
+    if w13_param() and model_axis_size > 1:
+        raise ValueError(f"{W13_PARAM_ENV}=1 needs a model axis of 1, got {model_axis_size}")
+
+
+def _is_expert_mlp(x) -> bool:
+    return isinstance(x, MoEExpertMlp)
+
+
+def _fused_gate_up(expert_mlp: MoEExpertMlp) -> MoEExpertMlp:
+    """``expert_mlp`` with its split gate and up entries as one ``w_gate_up`` entry; on a tree of flags (bools) the
+    fused entry takes their common flag."""
+    if expert_mlp.w_gate_up is not None or expert_mlp.w_gate is None:
+        return expert_mlp
+    w_gate, w_up = expert_mlp.w_gate, expert_mlp.w_up
+    if isinstance(w_gate, bool) or isinstance(w_up, bool):
+        if w_gate != w_up:
+            raise ValueError(f"w_gate and w_up must be flagged alike to fuse them, got {w_gate} and {w_up}")
+        fused = w_gate
+    else:
+        fused = jnp.concatenate([w_gate, w_up], axis=-1)
+    return dataclasses.replace(expert_mlp, w_gate=None, w_up=None, w_gate_up=fused)
+
+
+def w13_compute_layout(tree):
+    """``tree`` (parameters, a cast of them, their shardings' source or a tree of flags) in the compute layout: with
+    ``MARIN_W13_PARAM=1`` every ``MoEExpertMlp``'s ``w_gate`` and ``w_up`` become one ``w_gate_up``, their
+    concatenation along the last dimension (gate first). The identity with it off."""
+    if not w13_param():
+        return tree
+    w13_model_axis_check(_mesh_axis_size(get_abstract_mesh(), "model"))
+    return jax.tree.map(lambda x: _fused_gate_up(x) if _is_expert_mlp(x) else x, tree, is_leaf=_is_expert_mlp)
+
+
+def _split_gate_up(expert_mlp: MoEExpertMlp) -> MoEExpertMlp:
+    if expert_mlp.w_gate_up is None:
+        return expert_mlp
+    fused = expert_mlp.w_gate_up
+    half = fused.shape[-1] // 2
+    # Static slices of the last dimension: a ``[..., :half]`` index raises on an explicitly sharded array.
+    w_gate = jax.lax.slice_in_dim(fused, 0, half, axis=-1)
+    w_up = jax.lax.slice_in_dim(fused, half, 2 * half, axis=-1)
+    return dataclasses.replace(expert_mlp, w_gate=w_gate, w_up=w_up, w_gate_up=None)
+
+
+def w13_param_layout(tree):
+    """``tree`` (in the compute layout, e.g. the compute gradients) in the parameters' layout: every ``MoEExpertMlp``
+    that holds ``w_gate_up`` gets back ``w_gate`` and ``w_up``, its two halves of the last dimension. The identity on a
+    tree without ``w_gate_up``, so with ``MARIN_W13_PARAM`` off."""
+    return jax.tree.map(lambda x: _split_gate_up(x) if _is_expert_mlp(x) else x, tree, is_leaf=_is_expert_mlp)
 
 
 def router_wgrad_split() -> bool:
@@ -475,7 +535,6 @@ class MoEMLP(eqx.Module):
                 capacity_factor=cfg.capacity_factor,
                 pooled_transport_capacity_factor=cfg.pooled_transport_capacity_factor,
                 num_expert_waves=cfg.num_expert_waves,
-                fused_gate_up=w13_param(),
             ),
             cfg=cfg,
         )

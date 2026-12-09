@@ -19,6 +19,7 @@ layer scan:
   weight-gradient kernels fold each layer's gradient into them (``levanter.grug._moe.grad_accum``).
 """
 
+import dataclasses
 import functools
 import math
 from typing import Any, NamedTuple
@@ -29,6 +30,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 from jax.sharding import get_abstract_mesh, reshard
 from levanter.grug._moe.grad_accum import ExpertGradAccumulator
+from levanter.grug.grug_moe import MoEExpertMlp
 from levanter.grug.sharding import _mesh_axis_size
 
 from experiments.june_tpu_67b_a2b.moe.model import _BATCH_AXES
@@ -356,11 +358,33 @@ def _gather_into_sink_bwd(gathered_spec, _, cotangent):
 _gather_into_sink.defvjp(_gather_into_sink_fwd, _gather_into_sink_bwd)
 
 
+def _gate_up_like_sinks(layer, sinks):
+    """``layer`` with its expert gate and up shards as one ``w_gate_up`` where ``sinks`` has a ``w_gate_up`` sink and
+    the layer holds the two halves (``MARIN_W13_PARAM``, ``model.w13_compute_layout``): their concatenation, cast to
+    the sink's dtype, so each layer gathers one fused shard. ``w_gate`` and ``w_up`` become None, so the layer carries
+    one layout."""
+    sink = getattr(getattr(sinks, "mlp", None), "expert_mlp", None)
+    if not isinstance(sink, MoEExpertMlp) or sink.w_gate_up is None:
+        return layer
+    expert_mlp = layer.mlp.expert_mlp
+    if expert_mlp.w_gate_up is not None:
+        return layer
+    dtype = sink.w_gate_up.dtype
+    fused = jnp.concatenate([expert_mlp.w_gate.astype(dtype), expert_mlp.w_up.astype(dtype)], axis=-1)
+    fused_mlp = dataclasses.replace(expert_mlp, w_gate=None, w_up=None, w_gate_up=fused)
+    return eqx.tree_at(lambda b: b.mlp.expert_mlp, layer, fused_mlp)
+
+
 def apply_gathers(layer, sinks, buffers, index: jax.Array):
     """Gather the layer weights that have a sink in ``sinks`` (None elsewhere), cast to the sink's dtype, to the sink's
     sharding with ``_gather_into_sink``, and write each into layer ``index`` of its buffer in ``buffers``, the stacked
     destinations in the model's sharding. Returns the layer with the gathered weights in place, and the buffers. The
-    write carries the value only; the gradient leaves through the sink."""
+    write carries the value only; the gradient leaves through the sink.
+
+    With a fused ``w_gate_up`` sink and a layer of split gate and up shards (``MARIN_W13_PARAM``), the two shards are
+    concatenated first (``_gate_up_like_sinks``): one gather per layer, and the returned layer holds only the fused
+    weight."""
+    layer = _gate_up_like_sinks(layer, sinks)
 
     def gather(sink, weight):
         if sink is None:
