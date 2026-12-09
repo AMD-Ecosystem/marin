@@ -65,7 +65,10 @@ def _grug_scale_with_muon_hero(
     def init_fn(params):
         return ScaleByMuonState(momentum_buffer=otu.tree_zeros_like(params))
 
-    def update_fn(updates, state, params=None):
+    def update_fn(updates, state, params=None, *, orthogonalized=None):
+        """``orthogonalized``: called once with the tree of the 4-D leaves' Newton-Schulz results, in bf16 before
+        their cast back and shape scale (``None`` elsewhere), and returns the tree to continue with (same values). A
+        caller uses it to order other work against the Newton-Schulz (``optimization_barrier``)."""
         buf = jax.tree.map(
             lambda m, g: None if g is None else momentum * m + g,
             state.momentum_buffer,
@@ -110,12 +113,42 @@ def _grug_scale_with_muon_hero(
             scale = jnp.sqrt(jnp.maximum(1, fan_out / fan_in))
             return updated * scale
 
-        updates = jax.tree_util.tree_map_with_path(
-            transform_array,
-            updates,
-            params,
-            is_leaf=lambda x: x is None,
+        if orthogonalized is None:
+            updates = jax.tree_util.tree_map_with_path(
+                transform_array,
+                updates,
+                params,
+                is_leaf=lambda x: x is None,
+            )
+            return updates, ScaleByMuonState(momentum_buffer=buf)
+
+        def orthogonalize_4d(path, x, param):
+            if not hasattr(x, "ndim") or x.ndim != 4:
+                return None
+            return _newtonschulz_4d_distributed(
+                path,
+                x,
+                steps,
+                muon_eps,
+                coefficient_type,
+                use_syrk,
+                target_sharding=_target_named_sharding(param),
+                cast=False,
+            )
+
+        orthogonal = orthogonalized(
+            jax.tree_util.tree_map_with_path(orthogonalize_4d, updates, params, is_leaf=lambda x: x is None)
         )
+
+        def finish(path, x, param, updated):
+            if updated is None:
+                return transform_array(path, x, param)
+            # transform_array's cast back and shape scale.
+            fan_in, fan_out = updated.shape[-2:]
+            scale = jnp.sqrt(jnp.maximum(1, fan_out / fan_in))
+            return updated.astype(x.dtype) * scale
+
+        updates = jax.tree_util.tree_map_with_path(finish, updates, params, orthogonal, is_leaf=lambda x: x is None)
         return updates, ScaleByMuonState(momentum_buffer=buf)
 
     return optax.GradientTransformation(init_fn, update_fn)
@@ -227,8 +260,10 @@ def _newtonschulz_4d_bank_sharded(
     eps: float,
     coefficient_type: CoefficientType,
     use_syrk: bool,
+    cast: bool = True,
 ) -> jax.Array:
-    """Run 4-D Newton-Schulz over a bank-sharded stack, splitting spare axes across layers."""
+    """Run 4-D Newton-Schulz over a bank-sharded stack, splitting spare axes across layers. ``cast=False`` returns
+    the bf16 result instead of casting it to ``x``'s dtype."""
     layers = x.shape[0]
     bank_spec = bank_axes if len(bank_axes) > 1 else bank_axes[0]
     orig_layer_spec = orig_4d_spec[0] if len(orig_4d_spec) > 0 else None
@@ -273,7 +308,7 @@ def _newtonschulz_4d_bank_sharded(
     updated = reshard(updated_distributed, orig_4d_spec)
     if pad:
         updated = updated[:layers]
-    return updated.astype(x.dtype)
+    return updated.astype(x.dtype) if cast else updated
 
 
 def _newtonschulz_4d_distributed(
@@ -284,11 +319,13 @@ def _newtonschulz_4d_distributed(
     coefficient_type: CoefficientType,
     use_syrk: bool,
     target_sharding: NamedSharding | None = None,
+    cast: bool = True,
 ) -> jax.Array:
     """Run Newton-Schulz without gathering matrix dimensions.
 
     Preserve the parameter layout in the update so a composite expert/context
     bank does not become context-replicated with its master and momentum state.
+    ``cast=False`` returns the bf16 result (on a mesh) instead of casting it to ``x``'s dtype.
     """
 
     def local_ns(matrix):
@@ -314,7 +351,7 @@ def _newtonschulz_4d_distributed(
     # splits the bank over context, and the merged 3-D path below would gather it whole.
     if math.prod(int(mesh.shape.get(axis, 1)) for axis in bank_axes) > 1:
         return _newtonschulz_4d_bank_sharded(
-            x, mesh, mesh_shape_items, orig_4d_spec, bank_axes, steps, eps, coefficient_type, use_syrk
+            x, mesh, mesh_shape_items, orig_4d_spec, bank_axes, steps, eps, coefficient_type, use_syrk, cast
         )
 
     merged = layers * expert_count
@@ -354,7 +391,7 @@ def _newtonschulz_4d_distributed(
         updated_distributed = jax.vmap(local_ns)(x_distributed)
     updated_flat = reshard(updated_distributed, intermediate_3d_spec)
     updated_bf16 = jax.lax.reshape(updated_flat, (layers, expert_count, d, last), out_sharding=orig_4d_spec)
-    return updated_bf16.astype(x.dtype)
+    return updated_bf16.astype(x.dtype) if cast else updated_bf16
 
 
 def _newtonschulz_padded_stack_sharded(

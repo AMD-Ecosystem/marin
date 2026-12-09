@@ -241,54 +241,68 @@ def _is_none(x) -> bool:
 
 
 DENSE_NS_FIRST = True
-"""With the packed dense Newton-Schulz, run the expert (4-D, hero) Newton-Schulz between the dense one and the dense
-tail, across the dense gathers (``_dense_ns_first``). Only the schedule changes; tests turn it off to compare against
+"""With the packed dense Newton-Schulz, run the expert (4-D, hero) Newton-Schulz between the dense one and both
+tails, across the dense gathers (``_dense_ns_first``). Only the schedule changes; tests turn it off to compare against
 the unordered program."""
-
-
-def _leaf_name(path) -> str | None:
-    last = path[-1] if path else None
-    return getattr(last, "name", None) or getattr(last, "key", None)
 
 
 def _dense_ns_first(generic, hero_muon, hero_hyperball, updates, state, params, select):
     """The packed dense update and the expert (hero) update, with the expert Newton-Schulz between the dense
-    Newton-Schulz and the dense tail, so the dense gathers can run across it.
+    Newton-Schulz and both tails, so the dense gathers run across it.
 
     Nothing in the data orders the two independent updates, and XLA's GPU scheduler put the expert Newton-Schulz
     first, leaving the dense one and its parameter gather (2 GB at 8 GPUs) after it with little to hide the gather
-    behind. Two ``optimization_barrier``s fix the order. The dense Newton-Schulz results (before their gathers) and the
-    expert momentum go through the first: the expert momentum and Newton-Schulz (``hero_muon``) start from its
-    momentum, so they run after the dense Newton-Schulz. The gathered buffers, the expert Newton-Schulz results and the
-    expert parameters go through the second: the dense tail reads its buffers and the expert tail (``hero_hyperball``)
-    its parameters, so both run after the gathers and the expert Newton-Schulz. So the gathers are issued after the
-    dense Newton-Schulz and awaited before either tail, with the expert Newton-Schulz between. The expert tail must wait
-    too: its norms take small all-reduces, and XLA's GPU scheduler does not keep the gather in flight across another
-    collective, so with the expert tail free it placed the gather after those all-reduces, behind the expert
-    Newton-Schulz again. The expert tail reads the Newton-Schulz results directly, not through the barrier: its update
-    norms reduce in an order XLA picks from their producer's fusion, which the barrier would change (an ulp on the
-    expert w_down updates on CPU). The barriers pass values through unchanged: the numerics do not change.
-    ``hero_muon`` and ``hero_hyperball`` are the two halves of the hero MuonH transform (``scale_with_hero_muonh``),
-    called as it calls them."""
+    behind. Two ``optimization_barrier``s fix the order:
+
+    - The dense Newton-Schulz results (before their gathers) and the expert momentum: the expert momentum and
+      Newton-Schulz (``hero_muon``) start from the barrier's momentum, so they run after the dense Newton-Schulz.
+    - The gathered buffers and the expert Newton-Schulz results, in bf16 before their cast and shape scale
+      (``hero_muon``'s ``orthogonalized`` hook): the dense tail reads the barrier's buffers and everything after the
+      expert Newton-Schulz (the cast, the scale and the expert tail ``hero_hyperball``) the barrier's results, so both
+      tails wait for the gathers and the expert Newton-Schulz. The gathers are issued after the dense Newton-Schulz
+      and awaited before either tail.
+
+    The expert tail must wait too: its norms take small all-reduces, and XLA's GPU scheduler does not keep the gather
+    in flight across another collective, so with the expert tail (or part of it) free it placed the gather after
+    those all-reduces, behind most of the expert Newton-Schulz again.
+
+    The second barrier takes the expert results in bf16 and in the orientation Newton-Schulz computed them (a tall
+    matrix's transpose, as ``_zeropower_via_newtonschulz_local`` orthogonalizes it; transposed back after), so the
+    expert tail compiles as without it. The f32 results (after the cast and scale) cost, on GPU, writing the gate /
+    up results out in f32 and two transposes of their f32 masters per step; on CPU they kept XLA from folding the
+    learning rate's constants into w_down's shape scale and, in the other orientation, from sinking the gate / up norms'
+    reductions through the transpose, each an ulp of those updates. The barriers pass values through unchanged: the
+    numerics do not change. ``hero_muon`` and ``hero_hyperball`` are the two halves of the hero MuonH transform
+    (``scale_with_hero_muonh``), called as it calls them."""
     hero_updates, hero_params = select(updates, True), select(params, True)
     hero_state = state._replace(momentum_buffer=select(state.momentum_buffer, True))
-    expert, tail = [], []
+    momenta, expert = [], []
 
     def before_gather(parts):
         parts, momentum = jax.lax.optimization_barrier((parts, hero_state.momentum_buffer))
-        expert.append(hero_muon.update(hero_updates, hero_state._replace(momentum_buffer=momentum), hero_params))
+        momenta.append(momentum)
         return parts
 
     def after_gather(gathered):
-        # The expert results the expert tail reads through the barrier: all but w_down's (see above).
-        through = jax.tree_util.tree_map_with_path(
-            lambda path, x: None if x is None or _leaf_name(path) == "w_down" else x,
-            expert[0][0],
-            is_leaf=_is_none,
+        out = []
+
+        def orthogonalized(results):
+            leaves, treedef = jax.tree.flatten(results, is_leaf=_is_none)
+            tall = [x is not None and x.shape[-2] > x.shape[-1] for x in leaves]
+            leaves = [jnp.swapaxes(x, -1, -2) if t else x for x, t in zip(leaves, tall, strict=True)]
+            barrier_gathered, leaves = jax.lax.optimization_barrier((gathered, leaves))
+            out.append(barrier_gathered)
+            return treedef.unflatten([jnp.swapaxes(x, -1, -2) if t else x for x, t in zip(leaves, tall, strict=True)])
+
+        expert.append(
+            hero_muon.update(
+                hero_updates,
+                hero_state._replace(momentum_buffer=momenta[0]),
+                hero_params,
+                orthogonalized=orthogonalized,
+            )
         )
-        gathered, _, through = jax.lax.optimization_barrier((gathered, expert[0][0], through))
-        tail.append(jax.tree.map(lambda a, b: b if a is None else a, through, expert[0][0], is_leaf=_is_none))
-        return gathered
+        return out[0]
 
     generic_updates, generic_state = generic.update(
         select(updates, False),
@@ -299,7 +313,7 @@ def _dense_ns_first(generic, hero_muon, hero_hyperball, updates, state, params, 
     )
     # The packed path falls back to the replicated one (no gather, nothing to order) on meshes it does not cover.
     muon_updates, hero_state = expert[0] if expert else hero_muon.update(hero_updates, hero_state, hero_params)
-    return generic_updates, generic_state, hero_hyperball(hero_params, tail[0] if tail else muon_updates), hero_state
+    return generic_updates, generic_state, hero_hyperball(hero_params, muon_updates), hero_state
 
 
 def _with_momentum_layout(plan: PackedPlan, momentum_buffer):

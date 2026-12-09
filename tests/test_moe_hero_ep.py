@@ -810,6 +810,51 @@ def test_ep_newton_schulz_returns_to_expert_sharding():
     assert output.sharding == NamedSharding(mesh, P(None, "expert", "data", "model"))
 
 
+def test_hero_muon_hook_sees_the_bf16_expert_results_before_the_cast():
+    # ``orthogonalized`` (used by the June packed dense Newton-Schulz to order the expert Newton-Schulz with an
+    # optimization_barrier) gets each 4-D leaf's result in bf16 with the parameter's sharding, before the cast back and
+    # the shape scale, and None for the other leaves; an identity hook leaves the update's types as without it.
+    mesh = AbstractMesh(
+        axis_sizes=(1, 1, 8, 1, 1),
+        axis_names=("replica_dcn", "data", "expert", "context", "model"),
+        axis_types=(AxisType.Explicit,) * 5,
+    )
+    bank = NamedSharding(mesh, P(None, "expert", None, None))
+    params = {
+        "w_gate": jax.ShapeDtypeStruct((2, 16, 32, 8), jnp.float32, sharding=bank),
+        "w_down": jax.ShapeDtypeStruct((2, 16, 8, 32), jnp.float32, sharding=bank),
+        "dense": jax.ShapeDtypeStruct((16, 16), jnp.float32, sharding=NamedSharding(mesh, P())),
+    }
+    transform = grugmuon_hero._grug_scale_with_muon_hero(steps=1, use_syrk=False)
+    seen = []
+
+    def hook(results):
+        seen.append(
+            jax.tree.map(
+                lambda x: None if x is None else (x.dtype, x.shape, jax.typeof(x).sharding.spec),
+                results,
+                is_leaf=lambda x: x is None,
+            )
+        )
+        return results
+
+    with use_abstract_mesh(mesh):
+        state = jax.eval_shape(transform.init, params)
+        plain = jax.eval_shape(transform.update, params, state, params)
+        hooked = jax.eval_shape(lambda u, s, p: transform.update(u, s, p, orthogonalized=hook), params, state, params)
+
+    assert seen == [
+        {
+            "dense": None,
+            "w_down": (jnp.bfloat16, (2, 16, 8, 32), P(None, "expert", None, None)),
+            "w_gate": (jnp.bfloat16, (2, 16, 32, 8), P(None, "expert", None, None)),
+        }
+    ]
+    assert jax.tree.map(lambda x: (x.dtype, x.shape, x.sharding), hooked) == jax.tree.map(
+        lambda x: (x.dtype, x.shape, x.sharding), plain
+    )
+
+
 def test_ep_newton_schulz_preserves_context_bank_sharding():
     # Under CP the expert bank is split over ("expert", "context"). An update that came back on
     # "expert" alone would drag the parameter, its fp32 master and the momentum buffer back to a

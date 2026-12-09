@@ -918,8 +918,9 @@ def test_packed_step_runs_the_dense_newton_schulz_before_the_expert_one(scope, o
     # (DENSE_NS_FIRST) ties the expert momentum to the dense results before their gathers, and both tails to the
     # gathered buffers and the expert Newton-Schulz results: two optimization_barriers. So in the compiled update every
     # dense Newton-Schulz matmul precedes every expert one. Without the barriers XLA:CPU interleaves them, which shows
-    # the check can fail. (Where the GPU scheduler puts the gathers is checked on the GPU compile, not here: XLA:CPU
-    # runs collectives synchronously.)
+    # the check can fail. The second barrier takes the expert results in bf16 and in Newton-Schulz's orientation: the
+    # f32 results cost transposes of the f32 masters on GPU. (Where the GPU scheduler puts the gathers is checked on
+    # the GPU compile, not here: XLA:CPU runs collectives synchronously.)
     out = _run_on(
         4,
         _ORDER_PRELUDE
@@ -940,6 +941,26 @@ def test_packed_step_runs_the_dense_newton_schulz_before_the_expert_one(scope, o
         assert len(expert) == 45 and min(expert) < max(dense), (dense, expert)
         barriers = [x.count("stablehlo.optimization_barrier") for x in (lowered, unordered_lowered)]
         assert barriers[0] == barriers[1] + 2, barriers
+
+        def barrier_banks(text):
+            # Per optimization_barrier: the 4-D (expert bank) tensors it carries, as (shape, element type).
+            out = []
+            for line in text.splitlines():
+                if "stablehlo.optimization_barrier" in line:
+                    types = [t.split("x") for t in re.findall(r"tensor<([^>]*)>", line.split(" : ", 1)[1])]
+                    out.append(sorted((tuple(int(d) for d in t[:-1]), t[-1]) for t in types if len(t) == 5))
+            return out
+
+        new = barrier_banks(lowered)
+        for banks in barrier_banks(unordered_lowered):
+            new.remove(banks)
+        # The expert momentum (f32) goes through the first; the expert Newton-Schulz results through the second in
+        # bf16 and in the orientation Newton-Schulz computed them (wide), not as the f32 updates the tail reads.
+        assert len(new) == 2, new
+        momentum, results = sorted(new, key=lambda banks: [dtype != "f32" for _, dtype in banks])
+        assert len(momentum) == 3 and {{dtype for _, dtype in momentum}} == {{"f32"}}, new
+        assert len(results) == 3 and {{dtype for _, dtype in results}} == {{"bf16"}}, new
+        assert all(shape[-2] <= shape[-1] for shape, _ in results), results
         print("ok")
         """
         ),
@@ -947,38 +968,45 @@ def test_packed_step_runs_the_dense_newton_schulz_before_the_expert_one(scope, o
     assert "ok" in out
 
 
+_SCHEDULE_ONLY_PRELUDE = textwrap.dedent(
+    """
+    import optax
+
+    from experiments.amd.june_67b_a2b import model as amd
+    from experiments.amd.june_67b_a2b.parallel import zero1_sharded
+    from experiments.amd.june_67b_a2b.test_train import CONFIG, _assert_trees_equal, _w13_run
+    from experiments.grug.moe_hero_ep.optimizer import ExpertNormalization
+    from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+    mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)
+
+
+    def config(scope, expert_normalization, owner_tail):
+        return GrugMoeMuonHConfig(
+            learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization="packed",
+            dense_ns_scope=scope, dense_owner_tail=owner_tail,
+            expert_normalization=ExpertNormalization(expert_normalization),
+        )
+    """
+)
+
+
 @pytest.mark.timeout(1200)
+@pytest.mark.parametrize("expert_normalization", ["all_experts", "per_expert"])
 @pytest.mark.parametrize("scope", ["intra_node", "all"])
-def test_dense_newton_schulz_first_changes_only_the_schedule(scope):
-    # DENSE_NS_FIRST passes values through an optimization_barrier and splits the packed shard_map at the gather; it
-    # must not move a bit. Against the unordered program (the packed path before the barrier was added): June's MuonH
-    # update for three steps with ZeRO-1 (default tail and owner-side tail), and two train steps with
-    # MARIN_W13_PARAM on and off, ZeRO-1 and EMA (losses, parameters, optimizer state, EMA, hyperparameters).
+def test_dense_newton_schulz_first_changes_only_the_update(scope, expert_normalization):
+    # DENSE_NS_FIRST passes values through two optimization_barriers and splits the packed shard_map at the gather;
+    # it must not move a bit. Against the unordered program (the packed path without the barriers): June's MuonH
+    # update for three steps with ZeRO-1 sharded parameters, with the default and the owner-side dense tail.
     _run_on(
         4,
         _ORDER_PRELUDE
+        + _SCHEDULE_ONLY_PRELUDE
         + textwrap.dedent(
             f"""
-        import optax
-
-        from experiments.amd.june_67b_a2b import model as amd
-        from experiments.amd.june_67b_a2b.parallel import zero1_sharded
-        from experiments.amd.june_67b_a2b.test_train import CONFIG, _assert_trees_equal, _w13_run
-        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
-
-        mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)
-
-
-        def config(owner_tail=False):
-            return GrugMoeMuonHConfig(
-                learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization="packed",
-                dense_ns_scope={scope!r}, dense_owner_tail=owner_tail,
-            )
-
-
         def update_steps(first, owner_tail):
             june_optimizer.DENSE_NS_FIRST = first
-            transform = config(owner_tail).build(num_train_steps=10)
+            transform = config({scope!r}, {expert_normalization!r}, owner_tail).build(num_train_steps=10)
             with jax.set_mesh(mesh):
                 params = zero1_sharded(amd.Transformer.init(CONFIG, key=jax.random.PRNGKey(0)))
                 state = jax.jit(transform.init)(params)
@@ -999,16 +1027,58 @@ def test_dense_newton_schulz_first_changes_only_the_schedule(scope):
             for (updates, state), (ref_updates, ref_state) in zip(ordered, unordered, strict=True):
                 assert_bitwise(state, ref_state, "optimizer state")
                 assert_bitwise(updates, ref_updates, "update")
+        print("ok")
+        """
+        ),
+    )
 
-        for w13 in (False, True):
-            runs = []
-            for first in (True, False):
-                june_optimizer.DENSE_NS_FIRST = first
-                runs.append(_w13_run(config().build(10), w13=w13, zero1=True, ema_beta=0.9))
-            ordered, unordered = runs
-            assert ordered.losses == unordered.losses, (ordered.losses, unordered.losses)
-            for got, want in zip(ordered.states + ordered.hyperparams, unordered.states + unordered.hyperparams):
-                _assert_trees_equal(got, want)
+
+# (zero1, microbatches, expert_normalization, owner_tail, MARIN_W13_PARAM, in_kernel): every pair of the first five
+# settings appears in some row.
+_TRAIN_STEP_CASES = [
+    (True, 2, "all_experts", False, False, False),
+    (True, 4, "per_expert", True, True, False),
+    (False, 2, "per_expert", False, True, False),
+    (False, 4, "all_experts", True, False, False),
+    (True, 2, "per_expert", True, False, False),
+    (False, 4, "all_experts", False, True, True),
+]
+
+
+@pytest.mark.timeout(1500)
+@pytest.mark.parametrize(
+    ("zero1", "microbatches", "expert_normalization", "owner_tail", "w13", "in_kernel"), _TRAIN_STEP_CASES
+)
+@pytest.mark.parametrize("scope", ["intra_node", "all"])
+def test_dense_newton_schulz_first_changes_only_the_train_step(
+    scope, zero1, microbatches, expert_normalization, owner_tail, w13, in_kernel
+):
+    # The same against the unordered program for three train steps with EMA: losses, parameters, optimizer state, EMA,
+    # hyperparameters and the compute copy, bit for bit, with ZeRO-1 on and off, 2 and 4 microbatches, both expert
+    # normalizations, the owner-side dense tail and MARIN_W13_PARAM (with the in-kernel expert sums once).
+    _run_on(
+        4,
+        _ORDER_PRELUDE
+        + _SCHEDULE_ONLY_PRELUDE
+        + textwrap.dedent(
+            f"""
+        runs = []
+        for first in (True, False):
+            june_optimizer.DENSE_NS_FIRST = first
+            runs.append(
+                _w13_run(
+                    config({scope!r}, {expert_normalization!r}, {owner_tail}).build(10),
+                    w13={w13}, zero1={zero1}, microbatches={microbatches}, ema_beta=0.9, in_kernel={in_kernel}, steps=3,
+                )
+            )
+        ordered, unordered = runs
+        assert ordered.losses == unordered.losses, (ordered.losses, unordered.losses)
+        for got, want in zip(
+            ordered.states + ordered.hyperparams + ordered.compute,
+            unordered.states + unordered.hyperparams + unordered.compute,
+            strict=True,
+        ):
+            _assert_trees_equal(got, want)
         print("ok")
         """
         ),
