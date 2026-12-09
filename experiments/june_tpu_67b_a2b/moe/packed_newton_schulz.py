@@ -367,19 +367,27 @@ def packed_directions(
     eps: float,
     coefficient_type: CoefficientType,
     owner_tail: tuple[Sequence[jax.Array], Any] | None = None,
+    before_gather: Callable[[list[jax.Array]], list[jax.Array]] | None = None,
+    after_gather: Callable[[list[jax.Array]], list[jax.Array]] | None = None,
 ) -> list[jax.Array]:
     """Per packed leaf: its bf16 Newton-Schulz output, replicated.
 
     ``directions`` are the Nesterov directions of the packed leaves, slab-sharded (``plan.slab_spec``) when
     ``plan.zero`` and replicated otherwise. With ``owner_tail=(params, learning_rate)`` (the packed leaves' replicated
     parameters) each owner applies the shape scale and June's hyperball to its slots and the result per leaf is the
-    replicated f32 parameter delta instead."""
+    replicated f32 parameter delta instead.
+
+    ``before_gather`` sees the owners' results before the gathers (their bits, sharded over the gather axes) and
+    returns what the gathers read; the caller uses it to order other work after the Newton-Schulz (an
+    ``optimization_barrier``), so the gathers can overlap that work. ``after_gather`` sees the gathered buffers
+    and returns what the rest reads (the caller uses it to order the rest after that work). Both must return their
+    input's values."""
     layout = plan.layout
     axes, local_axes = layout.axes, layout.local_axes
     group_tables = [layout.leaf_tables(g) for g in layout.groups]
     params, learning_rate = owner_tail if owner_tail is not None else ((), 0.0)
 
-    def body(directions, params, learning_rate):
+    def owners(directions, params, learning_rate):
         d = jax.lax.axis_index(axes if len(axes) > 1 else axes[0])
         main_parts, rest_parts = [], []
         # Under intra_node both parts share one buffer, in the order ``_unpack`` reads them.
@@ -404,22 +412,52 @@ def packed_directions(
                 main_target.append(u[: g.k_main].reshape(-1))
             if g.k_rest:
                 rest_parts.append(u[g.k_main :].reshape(-1))
-        main = _all_gather(jnp.concatenate(main_parts), axes) if main_parts else None
-        rest = _all_gather(jnp.concatenate(rest_parts), local_axes) if rest_parts else None
-        return main, rest
+        # Each part's bits on this device: the gathers below read them as rows of one array sharded over their axes.
+        parts = []
+        if main_parts:
+            parts.append(jnp.concatenate(main_parts))
+        if rest_parts:
+            parts.append(jnp.concatenate(rest_parts))
+        return parts
+
+    def gathers(parts):
+        return [_all_gather(x, gather_axes) for x, gather_axes in zip(parts, part_axes, strict=True)]
+
+    # The gather axes of the main and the rest part, for the parts present (the rest only under ``intra_node``).
+    has_main = any(g.k_main for g in layout.groups) and axes != local_axes
+    has_rest = any(g.k_rest for g in layout.groups) or (axes == local_axes and any(g.k_main for g in layout.groups))
+    part_axes = [ax for ax, present in ((axes, has_main), (local_axes, has_rest)) if present]
+    # A part held by a device group spread over ``gather_axes`` (the rest part, under ``all``, is the same on every
+    # node, which the varying-axes check cannot see).
+    part_specs = [P(ax if len(ax) > 1 else ax[0]) if ax else P() for ax in part_axes]
+    mesh_axes = set(jax.sharding.get_abstract_mesh().axis_names)
 
     in_dir_specs = [plan.slab_spec(x.shape) if plan.zero else P() for x in directions]
     # The dense leaves name only size-1 axes (``make_plan``), so these reshards move no data.
     directions = [reshard(x, spec) for x, spec in zip(directions, in_dir_specs, strict=True)]
     params = [reshard(x, P()) for x in params]
-    main, rest = jax.shard_map(
-        body,
+    parts = jax.shard_map(
+        owners,
         in_specs=(in_dir_specs, [P()] * len(params), P()),
-        out_specs=(P(), P()),
-        axis_names=set(jax.sharding.get_abstract_mesh().axis_names),
-        # The node-local gathers' results are the same on every node, which the varying-axes check cannot see.
+        out_specs=part_specs,
+        axis_names=mesh_axes,
         check_vma=False,
     )(list(directions), params, jnp.asarray(learning_rate, jnp.float32))
+    if before_gather is not None:
+        parts = list(before_gather(list(parts)))
+    gathered = jax.shard_map(
+        gathers,
+        in_specs=(part_specs,),
+        out_specs=[P()] * len(part_specs),
+        axis_names=mesh_axes,
+        # The node-local gathers' results are the same on every node, which the varying-axes check cannot see.
+        check_vma=False,
+    )(list(parts))
+    if after_gather is not None:
+        gathered = list(after_gather(list(gathered)))
+    gathered = iter(gathered)
+    main = next(gathered) if has_main else None
+    rest = next(gathered) if has_rest else None
     dtype = directions[0].dtype if owner_tail is not None else jnp.bfloat16
     return _unpack(layout, main, rest, [x.shape for x in directions], dtype)
 

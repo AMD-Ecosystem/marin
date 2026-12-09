@@ -13,7 +13,9 @@ from levanter.optim.muon import ScaleByMuonState
 from levanter.optim.util import CoefficientType
 from levanter.utils.jax_utils import leaf_key_paths
 
+from experiments.grug.moe_hero_ep.grugmuon_hero import _grug_scale_with_muon_hero
 from experiments.grug.moe_hero_ep.optimizer import ExpertNormalization
+from experiments.grug.moe_hero_ep.optimizer import _scale_invariant_hyperball_updates as _hero_hyperball_updates
 from experiments.grug.moe_hero_ep.optimizer import scale_with_grug_muonh as scale_with_hero_muonh
 from experiments.june_tpu_67b_a2b.moe.adamh import scale_by_adamh
 from experiments.june_tpu_67b_a2b.moe.packed_newton_schulz import (
@@ -160,7 +162,9 @@ def scale_with_grug_muonh(
             return state
         return ScaleByMuonState(momentum_buffer=_with_momentum_layout(plan, state.momentum_buffer))
 
-    def update_fn(updates, state, params=None):
+    def update_fn(updates, state, params=None, *, before_gather=None, after_gather=None):
+        """``before_gather`` and ``after_gather``: ``packed_directions``'s, on the packed path only (neither is called
+        on the replicated path)."""
         if params is None:
             raise ValueError("scale_with_grug_muonh requires params for norm-preserving updates")
         plan = plan_for(params)
@@ -205,12 +209,22 @@ def scale_with_grug_muonh(
                 eps=muon_eps,
                 coefficient_type=coefficient_type,
                 owner_tail=(packed_params, learning_rate),
+                before_gather=before_gather,
+                after_gather=after_gather,
             )
             for i, update in zip(packed, deltas, strict=True):
                 out_updates[i] = update
             return treedef.unflatten(out_updates), ScaleByMuonState(momentum_buffer=treedef.unflatten(out_momentum))
 
-        gathered = packed_directions(plan, directions, steps=steps, eps=muon_eps, coefficient_type=coefficient_type)
+        gathered = packed_directions(
+            plan,
+            directions,
+            steps=steps,
+            eps=muon_eps,
+            coefficient_type=coefficient_type,
+            before_gather=before_gather,
+            after_gather=after_gather,
+        )
         # grugmuon.py's cast back to the direction's dtype and shape scale, then June's hyperball on the whole
         # replicated leaves, exactly as the replicated path runs them.
         muon_updates = [u.astype(directions[j].dtype) * shape_scale(u.shape[-2:]) for j, u in enumerate(gathered)]
@@ -224,6 +238,68 @@ def scale_with_grug_muonh(
 
 def _is_none(x) -> bool:
     return x is None
+
+
+DENSE_NS_FIRST = True
+"""With the packed dense Newton-Schulz, run the expert (4-D, hero) Newton-Schulz between the dense one and the dense
+tail, across the dense gathers (``_dense_ns_first``). Only the schedule changes; tests turn it off to compare against
+the unordered program."""
+
+
+def _leaf_name(path) -> str | None:
+    last = path[-1] if path else None
+    return getattr(last, "name", None) or getattr(last, "key", None)
+
+
+def _dense_ns_first(generic, hero_muon, hero_hyperball, updates, state, params, select):
+    """The packed dense update and the expert (hero) update, with the expert Newton-Schulz between the dense
+    Newton-Schulz and the dense tail, so the dense gathers can run across it.
+
+    Nothing in the data orders the two independent updates, and XLA's GPU scheduler put the expert Newton-Schulz
+    first, leaving the dense one and its parameter gather (2 GB at 8 GPUs) after it with little to hide the gather
+    behind. Two ``optimization_barrier``s fix the order. The dense Newton-Schulz results (before their gathers) and the
+    expert momentum go through the first: the expert momentum and Newton-Schulz (``hero_muon``) start from its
+    momentum, so they run after the dense Newton-Schulz. The gathered buffers, the expert Newton-Schulz results and the
+    expert parameters go through the second: the dense tail reads its buffers and the expert tail (``hero_hyperball``)
+    its parameters, so both run after the gathers and the expert Newton-Schulz. So the gathers are issued after the
+    dense Newton-Schulz and awaited before either tail, with the expert Newton-Schulz between. The expert tail must wait
+    too: its norms take small all-reduces, and XLA's GPU scheduler does not keep the gather in flight across another
+    collective, so with the expert tail free it placed the gather after those all-reduces, behind the expert
+    Newton-Schulz again. The expert tail reads the Newton-Schulz results directly, not through the barrier: its update
+    norms reduce in an order XLA picks from their producer's fusion, which the barrier would change (an ulp on the
+    expert w_down updates on CPU). The barriers pass values through unchanged: the numerics do not change.
+    ``hero_muon`` and ``hero_hyperball`` are the two halves of the hero MuonH transform (``scale_with_hero_muonh``),
+    called as it calls them."""
+    hero_updates, hero_params = select(updates, True), select(params, True)
+    hero_state = state._replace(momentum_buffer=select(state.momentum_buffer, True))
+    expert, tail = [], []
+
+    def before_gather(parts):
+        parts, momentum = jax.lax.optimization_barrier((parts, hero_state.momentum_buffer))
+        expert.append(hero_muon.update(hero_updates, hero_state._replace(momentum_buffer=momentum), hero_params))
+        return parts
+
+    def after_gather(gathered):
+        # The expert results the expert tail reads through the barrier: all but w_down's (see above).
+        through = jax.tree_util.tree_map_with_path(
+            lambda path, x: None if x is None or _leaf_name(path) == "w_down" else x,
+            expert[0][0],
+            is_leaf=_is_none,
+        )
+        gathered, _, through = jax.lax.optimization_barrier((gathered, expert[0][0], through))
+        tail.append(jax.tree.map(lambda a, b: b if a is None else a, through, expert[0][0], is_leaf=_is_none))
+        return gathered
+
+    generic_updates, generic_state = generic.update(
+        select(updates, False),
+        state._replace(momentum_buffer=select(state.momentum_buffer, False)),
+        select(params, False),
+        before_gather=before_gather,
+        after_gather=after_gather,
+    )
+    # The packed path falls back to the replicated one (no gather, nothing to order) on meshes it does not cover.
+    muon_updates, hero_state = expert[0] if expert else hero_muon.update(hero_updates, hero_state, hero_params)
+    return generic_updates, generic_state, hero_hyperball(hero_params, tail[0] if tail else muon_updates), hero_state
 
 
 def _with_momentum_layout(plan: PackedPlan, momentum_buffer):
@@ -402,6 +478,20 @@ class GrugMoeMuonHConfig(OptimizerConfig):
                 )
                 # Levanter's generic Newton-Schulz passes 4-D directions through unorthogonalised.
                 hero = scale_with_hero_muonh(**common, use_syrk=False, expert_normalization=self.expert_normalization)
+                # The same transform's two halves (scale_with_hero_muonh), for _dense_ns_first.
+                hero_muon = _grug_scale_with_muon_hero(
+                    momentum=self.momentum,
+                    nesterov=self.nesterov,
+                    steps=self.backend_steps,
+                    muon_eps=self.muon_epsilon,
+                    coefficient_type=self.coefficient_type,
+                    use_syrk=False,
+                )
+
+                def hero_hyperball(params, updates):
+                    return _hero_hyperball_updates(
+                        params, updates, learning_rate, ExpertNormalization(self.expert_normalization)
+                    )
 
                 def update_fn(updates, state, params=None):
                     if params is None:
@@ -420,8 +510,13 @@ class GrugMoeMuonHConfig(OptimizerConfig):
                             select(updates, four_dimensional), substate, select(params, four_dimensional)
                         )
 
-                    generic_updates, generic_state = apply(generic, False)
-                    hero_updates, hero_state = apply(hero, True)
+                    if self.dense_orthogonalization == "packed" and DENSE_NS_FIRST:
+                        generic_updates, generic_state, hero_updates, hero_state = _dense_ns_first(
+                            generic, hero_muon, hero_hyperball, updates, state, params, select
+                        )
+                    else:
+                        generic_updates, generic_state = apply(generic, False)
+                        hero_updates, hero_state = apply(hero, True)
 
                     def merge(a, b):
                         return a if a is not None else b

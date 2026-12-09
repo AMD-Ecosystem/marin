@@ -832,3 +832,184 @@ def test_checkpoints_restore_across_w13_and_dense_orthogonalization_at_once(tmp_
         print("ok")
         """,
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The packed path's schedule: the dense Newton-Schulz (and the start of its gathers) before the expert one.
+
+_ORDER_PRELUDE = textwrap.dedent(
+    """
+    from experiments.june_tpu_67b_a2b.moe import optimizer as june_optimizer
+
+
+    def ns_positions(hlo):
+        # ENTRY launch positions of the Newton-Schulz matmuls of a compiled MuonH update: (dense, expert). A matmul
+        # launch is a dot, or a fusion / call whose computation holds one; it is dense if it reads (through the
+        # ENTRY dataflow) a dense MuonH momentum buffer and expert if it reads an expert bank's (``expert_mlp``).
+        # The source metadata cannot tell them apart: XLA:CPU's matmul fusions often carry none.
+        comps, entry, current = {}, None, None
+        for line in hlo.splitlines():
+            header = re.match(r"^(ENTRY )?%([\\w.\\-]+) .*\\{$", line)
+            if header:
+                current = header.group(2)
+                comps[current] = []
+                entry = current if header.group(1) else entry
+            elif current and (m := re.match(r"^\\s+(?:ROOT )?%([\\w.\\-]+) = (.*)$", line)):
+                comps[current].append((m.group(1), m.group(2)))
+        memo = {}
+
+        def has_dot(name):
+            if name not in memo:
+                memo[name] = False
+                memo[name] = any(
+                    " dot(" in body
+                    or any(has_dot(c) for c in re.findall(r"(?:calls|to_apply|body)=%([\\w.\\-]+)", body))
+                    for _, body in comps.get(name, [])
+                )
+            return memo[name]
+
+        reads = {}
+        dense, expert, position = [], [], 0
+        for name, body in comps[entry]:
+            if " parameter(" in body:
+                op = re.search(r'op_name="([^"]*)"', body)
+                op = op.group(1) if op else ""
+                kind = set()
+                if "momentum_buffer" in op:
+                    kind.add("expert" if "expert_mlp" in op else "dense")
+                reads[name] = kind
+                continue
+            callees = r"(?:calls|to_apply|body|condition)=%[\\w.\\-]+"
+            operands = re.sub(callees + r"|control-predecessors=\\{[^}]*\\}", "", body)
+            reads[name] = set().union(*(reads.get(o, set()) for o in re.findall(r"%([\\w.\\-]+)", operands)))
+            if any(t in body for t in (" get-tuple-element(", " tuple(", " bitcast(", " constant(")):
+                continue
+            matmul = " dot(" in body or any(has_dot(c) for c in re.findall(r"(?:calls|body)=%([\\w.\\-]+)", body))
+            if matmul and reads[name] == {"dense"}:
+                dense.append(position)
+            elif matmul and reads[name] == {"expert"}:
+                expert.append(position)
+            position += 1
+        return dense, expert
+
+
+    def compiled_update(scope, owner_tail, first):
+        june_optimizer.DENSE_NS_FIRST = first
+        config = GrugMoeMuonHConfig(
+            learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization="packed",
+            dense_ns_scope=scope, dense_owner_tail=owner_tail,
+        )
+        transform = config.build(num_train_steps=10)
+        with jax.set_mesh(compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)):
+            params = zero1_sharded(amd.Transformer.init(CONFIG, key=jax.random.PRNGKey(0)))
+            state = jax.jit(transform.init)(params)
+            lowered = jax.jit(transform.update).lower(params, state, params)
+            return lowered.as_text(), lowered.compile().as_text()
+    """
+)
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("owner_tail", [False, True])
+@pytest.mark.parametrize("scope", ["intra_node", "all"])
+def test_packed_step_runs_the_dense_newton_schulz_before_the_expert_one(scope, owner_tail):
+    # The dense and the expert (hero) Newton-Schulz are independent, and XLA scheduled the expert one first, leaving
+    # the dense one and its parameter gather to the end with nothing to hide the gather behind. The packed path
+    # (DENSE_NS_FIRST) ties the expert momentum to the dense results before their gathers, and both tails to the
+    # gathered buffers and the expert Newton-Schulz results: two optimization_barriers. So in the compiled update every
+    # dense Newton-Schulz matmul precedes every expert one. Without the barriers XLA:CPU interleaves them, which shows
+    # the check can fail. (Where the GPU scheduler puts the gathers is checked on the GPU compile, not here: XLA:CPU
+    # runs collectives synchronously.)
+    out = _run_on(
+        4,
+        _ORDER_PRELUDE
+        + textwrap.dedent(
+            f"""
+        from experiments.amd.june_67b_a2b import model as amd
+        from experiments.amd.june_67b_a2b.parallel import zero1_sharded
+        from experiments.amd.june_67b_a2b.test_train import CONFIG
+        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+        lowered, compiled = compiled_update({scope!r}, {owner_tail}, first=True)
+        dense, expert = ns_positions(compiled)
+        # 3 matmuls per iteration: 5 iterations of the dense groups (3 or 4 of them) and of the 3 expert banks.
+        assert len(dense) >= 45 and len(expert) == 45, (len(dense), len(expert))
+        assert max(dense) < min(expert), (dense, expert)
+        unordered_lowered, compiled = compiled_update({scope!r}, {owner_tail}, first=False)
+        dense, expert = ns_positions(compiled)
+        assert len(expert) == 45 and min(expert) < max(dense), (dense, expert)
+        barriers = [x.count("stablehlo.optimization_barrier") for x in (lowered, unordered_lowered)]
+        assert barriers[0] == barriers[1] + 2, barriers
+        print("ok")
+        """
+        ),
+    )
+    assert "ok" in out
+
+
+@pytest.mark.timeout(1200)
+@pytest.mark.parametrize("scope", ["intra_node", "all"])
+def test_dense_newton_schulz_first_changes_only_the_schedule(scope):
+    # DENSE_NS_FIRST passes values through an optimization_barrier and splits the packed shard_map at the gather; it
+    # must not move a bit. Against the unordered program (the packed path before the barrier was added): June's MuonH
+    # update for three steps with ZeRO-1 (default tail and owner-side tail), and two train steps with
+    # MARIN_W13_PARAM on and off, ZeRO-1 and EMA (losses, parameters, optimizer state, EMA, hyperparameters).
+    _run_on(
+        4,
+        _ORDER_PRELUDE
+        + textwrap.dedent(
+            f"""
+        import optax
+
+        from experiments.amd.june_67b_a2b import model as amd
+        from experiments.amd.june_67b_a2b.parallel import zero1_sharded
+        from experiments.amd.june_67b_a2b.test_train import CONFIG, _assert_trees_equal, _w13_run
+        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+        mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)
+
+
+        def config(owner_tail=False):
+            return GrugMoeMuonHConfig(
+                learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization="packed",
+                dense_ns_scope={scope!r}, dense_owner_tail=owner_tail,
+            )
+
+
+        def update_steps(first, owner_tail):
+            june_optimizer.DENSE_NS_FIRST = first
+            transform = config(owner_tail).build(num_train_steps=10)
+            with jax.set_mesh(mesh):
+                params = zero1_sharded(amd.Transformer.init(CONFIG, key=jax.random.PRNGKey(0)))
+                state = jax.jit(transform.init)(params)
+                step = jax.jit(transform.update)
+                out = []
+                for i in range(3):
+                    grads = jax.tree.map(
+                        lambda p: jax.random.normal(jax.random.key(i), p.shape, p.dtype, out_sharding=p.sharding), params
+                    )
+                    updates, state = step(grads, state, params)
+                    out.append((host(updates), host(state)))
+                    params = optax.apply_updates(params, updates)
+            return out
+
+
+        for owner_tail in (False, True):
+            ordered, unordered = update_steps(True, owner_tail), update_steps(False, owner_tail)
+            for (updates, state), (ref_updates, ref_state) in zip(ordered, unordered, strict=True):
+                assert_bitwise(state, ref_state, "optimizer state")
+                assert_bitwise(updates, ref_updates, "update")
+
+        for w13 in (False, True):
+            runs = []
+            for first in (True, False):
+                june_optimizer.DENSE_NS_FIRST = first
+                runs.append(_w13_run(config().build(10), w13=w13, zero1=True, ema_beta=0.9))
+            ordered, unordered = runs
+            assert ordered.losses == unordered.losses, (ordered.losses, unordered.losses)
+            for got, want in zip(ordered.states + ordered.hyperparams, unordered.states + unordered.hyperparams):
+                _assert_trees_equal(got, want)
+        print("ok")
+        """
+        ),
+    )
