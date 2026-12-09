@@ -137,7 +137,12 @@ class GrugModelConfig:
     fuse them into a single (E, D, 2I) tensor at init time, eliminating the
     per-forward concat temp (~6.7 GB at d=2560, BS=4096) and running one
     bigger NS call per expert. Changes NS semantics; use only for throughput
-    probes unless you're OK with the different optimization target."""
+    probes unless you're OK with the different optimization target.
+
+    Not the same as the AMD copy's ``MARIN_W13_PARAM=1``
+    (``experiments.amd.june_67b_a2b.model.w13_param``), which fuses only the
+    compute layout: its parameters, optimizer state and checkpoints stay
+    split, so NS still orthogonalises each half on its own."""
     use_array_stacked_blocks: bool = False
     """Stack all transformer blocks into a single ``ArrayStacked[Block]`` and run
     them through one ``jax.lax.scan``. Collapses N per-layer subgraphs into one
