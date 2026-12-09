@@ -696,3 +696,139 @@ def test_checkpoints_restore_across_dense_orthogonalizations(tmp_path):
                 assert abs(losses["saved"][1] - losses["restored"][1]) <= 1e-3 * abs(losses["saved"][1]), losses
         """,
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Both at once: the W13 compute layout (MARIN_W13_PARAM) and the packed dense Newton-Schulz.
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("scope", ["intra_node", "all"])
+def test_w13_with_packed_dense_newton_schulz_steps_like_neither(scope):
+    # MARIN_W13_PARAM=1 with dense_orthogonalization="packed" (ZeRO-dense), ZeRO-1 and EMA, two train steps. W13
+    # changes only the compute layout and packing only where the dense Newton-Schulz runs, so neither sees the other:
+    # against W13 off with the same packed path, the losses, parameters, optimizer state, EMA and hyperparameters are
+    # bitwise. Against W13 off with the replicated dense path, the losses, optimizer state and hyperparameters are
+    # bitwise, and so are the parameters and EMA but on the tall 3-D dense stacks (attention w_v, the shared expert's
+    # w_up), whose hyperball reduces in another order in the packed program (``assert_ulps``, packed_newton_schulz):
+    # those move by at most a few ulps of the parameter.
+    _run_on(
+        4,
+        f"""
+        from experiments.amd.june_67b_a2b.test_train import _assert_trees_equal, _w13_run
+        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+
+        def optimizer(dense):
+            return GrugMoeMuonHConfig(
+                learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization=dense,
+                dense_ns_scope={scope!r},
+            ).build(10)
+
+
+        replicated = _w13_run(optimizer("replicated"), w13=False, zero1=True, ema_beta=0.9)
+        split = _w13_run(optimizer("packed"), w13=False, zero1=True, ema_beta=0.9)
+        both = _w13_run(optimizer("packed"), w13=True, zero1=True, ema_beta=0.9)
+        assert both.compute[-1].stacked_blocks.stacked.mlp.expert_mlp.w_gate is None
+        assert split.compute[-1].stacked_blocks.stacked.mlp.expert_mlp.w_gate is not None
+        for reference in (split, replicated):
+            assert both.losses == reference.losses, (both.losses, reference.losses)
+            for got, want in zip(both.hyperparams, reference.hyperparams, strict=True):
+                _assert_trees_equal(got, want)
+        for got, want in zip(both.states, split.states, strict=True):
+            _assert_trees_equal(got, want)
+        reordered = []
+        for (params, opt_state, ema), (ref_params, ref_opt_state, ref_ema) in zip(
+            both.states, replicated.states, strict=True
+        ):
+            _assert_trees_equal(opt_state, ref_opt_state)
+            assert_ulps(params, ref_params, ref_params, "parameters")
+            assert_ulps(ema, ref_ema, ref_params, "EMA")
+            reordered += [
+                jax.tree_util.keystr(path)
+                for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(params), jax.tree.leaves(ref_params))
+                if not np.array_equal(a, b)
+            ]
+        # The bound is live: the packed program does reorder some tall stack's hyperball here.
+        assert reordered, "packed and replicated parameters are bitwise; tighten assert_ulps to assert_bitwise"
+        """,
+    )
+
+
+@pytest.mark.timeout(900)
+def test_checkpoints_restore_across_w13_and_dense_orthogonalization_at_once(tmp_path):
+    # A checkpoint saved with (MARIN_W13_PARAM=0, replicated) restores into a (MARIN_W13_PARAM=1, packed) run and the
+    # other way round: the checkpoint holds the split leaves either way, the restored state has the restoring run's
+    # shardings and the saved values, its compute copy is rebuilt in the restoring run's layout, and it trains on
+    # with the saved run's losses.
+    _run_on(
+        4,
+        f"""
+        from levanter.checkpoint import load_checkpoint, save_checkpoint
+
+        from experiments.amd.june_67b_a2b import train
+        from experiments.amd.june_67b_a2b.test_train import ACCUMULATION_CONFIG, MIXED_POLICY, PADDED_BATCH, _w13
+        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+        mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)
+        SETTINGS = {{"split_replicated": (False, "replicated"), "w13_packed": (True, "packed")}}
+
+
+        def build(name):
+            w13, dense = SETTINGS[name]
+            optimizer = GrugMoeMuonHConfig(
+                learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization=dense,
+                dense_ns_scope="all",
+            ).build(10)
+            with _w13(w13):
+                initial = jax.jit(
+                    lambda k: train.initial_state(
+                        ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=0.9, zero1=True
+                    )
+                )
+                exemplar = initial(jax.random.key(0))
+                step = train._make_train_step(
+                    optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=0.9, microbatches=2, zero1=True
+                )
+                # Trace the step under its own MARIN_W13_PARAM setting.
+                step = step.lower(exemplar, PADDED_BATCH).compile()
+            return exemplar, step
+
+
+        def shardings(state):
+            return [x.sharding for x in jax.tree.leaves(train._checkpointed(state))]
+
+
+        with jax.set_mesh(mesh):
+            runs = {{name: build(name) for name in SETTINGS}}
+            exemplars = {{name: exemplar for name, (exemplar, _) in runs.items()}}
+            assert jax.tree.structure(train._checkpointed(exemplars["split_replicated"])) == jax.tree.structure(
+                train._checkpointed(exemplars["w13_packed"])
+            )
+            assert shardings(exemplars["split_replicated"]) != shardings(exemplars["w13_packed"])
+            assert exemplars["w13_packed"].compute_params.stacked_blocks.stacked.mlp.expert_mlp.w_gate is None
+            for saved_with, restored_with in (("split_replicated", "w13_packed"), ("w13_packed", "split_replicated")):
+                state, step = runs[saved_with]
+                for _ in range(2):
+                    state, _, _ = step(state, PADDED_BATCH)
+                path = str({str(tmp_path)!r}) + "/" + saved_with
+                save_checkpoint(train._checkpointed(state), step=2, checkpoint_path=path)
+                saved = host(train._checkpointed(state))
+                exemplar = exemplars[restored_with]
+                restored = load_checkpoint(train._checkpointed(exemplar), path, mesh=mesh)
+                assert jax.tree.structure(restored) == jax.tree.structure(train._checkpointed(exemplar))
+                assert shardings(restored) == shardings(exemplar)
+                assert_bitwise(host(restored), saved, "restored state")
+                with _w13(SETTINGS[restored_with][0]):
+                    restored = train.rebuilt_compute_params(restored, MIXED_POLICY, train.compute_shardings(exemplar))
+                assert jax.tree.structure(restored.compute_params) == jax.tree.structure(exemplar.compute_params)
+                losses = {{}}
+                for name, (s, run_step) in (("saved", (state, step)), ("restored", (restored, runs[restored_with][1]))):
+                    losses[name] = []
+                    for _ in range(2):
+                        s, metrics, _ = run_step(s, PADDED_BATCH)
+                        losses[name].append(float(metrics["train/loss"]))
+                assert losses["saved"] == losses["restored"], losses
+        print("ok")
+        """,
+    )
