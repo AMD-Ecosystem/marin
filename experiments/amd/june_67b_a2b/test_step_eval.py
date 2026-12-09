@@ -25,6 +25,7 @@ from experiments.amd.june_67b_a2b.test_train import (
     PADDED_BATCH,
     Batch,
     _accumulation_mesh,
+    _w13,
 )
 from experiments.june_tpu_67b_a2b.moe.train import GrugEvalConfig
 
@@ -35,9 +36,12 @@ _EVAL_WEIGHT[:, -1] = 0
 EVAL_BATCH = Batch(_EVAL_TOKENS, _EVAL_WEIGHT, None)
 
 
-def test_step_eval_evaluates_the_weights_the_step_starts_from_and_leaves_the_step_alone():
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("w13", [False, True])
+def test_step_eval_evaluates_the_weights_the_step_starts_from_and_leaves_the_step_alone(w13):
     # K=2 with ZeRO-1 and a bfloat16 compute copy, as best7 trains: the eval gathers the compute-dtype weights itself.
-    with use_test_devices(4), jax.set_mesh(_accumulation_mesh()):
+    # With MARIN_W13_PARAM it builds them in the fused compute layout.
+    with use_test_devices(4), _w13(w13), jax.set_mesh(_accumulation_mesh()):
         initial = jax.jit(
             lambda k: train.initial_state(
                 ACCUMULATION_CONFIG, optimizer=OPTIMIZER, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=True
@@ -78,6 +82,30 @@ def test_step_eval_evaluates_the_weights_the_step_starts_from_and_leaves_the_ste
     assert weight == float(_EVAL_WEIGHT.sum())
     # Chunked into the two microbatches in bfloat16: the sum is reordered, not changed.
     assert cross_entropy == pytest.approx(expected, rel=2e-3)
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("zero1", [False, True])
+def test_step_eval_with_the_w13_compute_layout_matches_the_split_one(zero1):
+    # MARIN_W13_PARAM: the eval's fused compute copy gives the split one's metrics bit for bit, after a train step.
+    metrics = {}
+    with use_test_devices(4):
+        for on in (False, True):
+            with _w13(on), jax.set_mesh(_accumulation_mesh()):
+                state = jax.jit(
+                    lambda k: train.initial_state(
+                        ACCUMULATION_CONFIG, optimizer=OPTIMIZER, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=zero1
+                    )
+                )(jax.random.key(0))
+                step = train._make_train_step(
+                    OPTIMIZER, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=zero1
+                )
+                state, _, _ = step(state, PADDED_BATCH)
+                evaluate = train._make_step_eval(MIXED_POLICY, train.compute_shardings(state), rows_per_chunk=4)
+                metrics[on] = jax.tree.map(np.asarray, evaluate(state.params, state.pending_qb_betas, EVAL_BATCH))
+    assert set(metrics[True]) == set(metrics[False]) == set(_eval_keys())
+    for key in _eval_keys():
+        np.testing.assert_array_equal(metrics[True][key], metrics[False][key], err_msg=key)
 
 
 def _eval_keys() -> tuple[str, str]:

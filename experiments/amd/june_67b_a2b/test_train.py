@@ -216,15 +216,23 @@ def test_final_save_writes_the_last_step_once(trainer, tmp_path, every, saved_st
 # microbatch. Rows 0, 3 and 6 end in three padding positions, so the microbatches route unequal numbers of tokens, and
 # the router z-loss is on, so its token-share weighting matters.
 ACCUMULATION_CONFIG = dataclasses.replace(CONFIG, router_z_loss_coef=0.01)
-_SEGMENT_IDS = np.zeros((8, CONFIG.max_seq_len), np.int32)
-_SEGMENT_IDS[::3, -3:] = -1
-_LOSS_WEIGHT = np.where(_SEGMENT_IDS >= 0, 1.0, 0.0).astype(np.float32)
-_LOSS_WEIGHT[:, -1] = 0
-PADDED_BATCH = Batch(
-    np.asarray(jax.random.randint(jax.random.key(1), _SEGMENT_IDS.shape, 0, CONFIG.vocab_size)),
-    _LOSS_WEIGHT,
-    AttentionMask(is_causal=True, segment_ids=(_SEGMENT_IDS, _SEGMENT_IDS)),
-)
+
+
+def _padded_batch(rows: int) -> Batch:
+    segment_ids = np.zeros((rows, CONFIG.max_seq_len), np.int32)
+    segment_ids[::3, -3:] = -1
+    loss_weight = np.where(segment_ids >= 0, 1.0, 0.0).astype(np.float32)
+    loss_weight[:, -1] = 0
+    return Batch(
+        np.asarray(jax.random.randint(jax.random.key(1), segment_ids.shape, 0, CONFIG.vocab_size)),
+        loss_weight,
+        AttentionMask(is_causal=True, segment_ids=(segment_ids, segment_ids)),
+    )
+
+
+PADDED_BATCH = _padded_batch(8)
+# Sixteen rows, for K=4 (production's --microbatches 4): with ZeRO-1 the scan over the middle microbatches runs.
+PADDED_BATCH_16 = _padded_batch(16)
 # Plain momentum SGD: the first update is the gradient times the learning rate, and its state has the weights' shapes.
 OPTIMIZER = optax.sgd(0.5, momentum=0.9)
 # Compiled without the collective combiners, so every reduction and gather keeps its own shape and op_name.
@@ -545,7 +553,9 @@ def _w13_run(
     optimizer, *, w13: bool, zero1: bool, microbatches: int = 2, ema_beta=None, in_kernel=False, steps=2
 ) -> W13Run:
     """``steps`` train steps on ``ACCUMULATION_CONFIG`` in mixed precision with ``MARIN_W13_PARAM`` on or off, on the
-    accumulation mesh (four devices, set up by the caller)."""
+    accumulation mesh (four devices, set up by the caller). One row per batch shard per microbatch: ``PADDED_BATCH``
+    up to two microbatches, ``PADDED_BATCH_16`` up to four."""
+    batch = PADDED_BATCH if microbatches <= 2 else PADDED_BATCH_16
     with _w13(w13, in_kernel=in_kernel), jax.set_mesh(_accumulation_mesh()):
         state = jax.jit(
             lambda k: train.initial_state(
@@ -559,7 +569,7 @@ def _w13_run(
         )
         run = W13Run([], [], [], [])
         for _ in range(steps):
-            state, metrics, _ = step(state, PADDED_BATCH)
+            state, metrics, _ = step(state, batch)
             run.states.append(jax.tree.map(np.asarray, (state.params, state.opt_state, state.ema_params)))
             run.losses.append(float(metrics["train/loss"]))
             run.hyperparams.append(jax.tree.map(np.asarray, metrics[train._OPTIMIZER_HYPERPARAMS_KEY]))
@@ -632,6 +642,15 @@ def test_w13_compute_layout_with_one_microbatch():
     """With one microbatch (no ZeRO-1) the gradients come straight from differentiating the fused compute copy."""
     with use_test_devices(4):
         assert_w13_matches_split(_adamw_clip, zero1=False, microbatches=1, ema_beta=0.9)
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("in_kernel", [False, True])
+def test_w13_compute_layout_with_middle_microbatches(in_kernel):
+    """K=4 with ZeRO-1, as production trains: the first microbatch runs before the loop and the scan over the middle
+    two reads the fused gathered gate|up and carries the fused gradient sum; still bit for bit the split run."""
+    with use_test_devices(4):
+        assert_w13_matches_split(_adamw_clip, zero1=True, microbatches=4, ema_beta=0.9, in_kernel=in_kernel)
 
 
 def test_w13_compute_layout_leaves_the_parameter_tree_split():
@@ -740,14 +759,15 @@ def _top_level_ops(hlo: str, kinds: tuple[str, ...]) -> collections.Counter:
 
 
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize("zero1", [False, True])
-def test_w13_compute_layout_adds_no_stacked_copies_and_gathers_one_fused_shard(zero1):
+@pytest.mark.parametrize(("zero1", "microbatches"), [(False, 2), (True, 2), (True, 4)])
+def test_w13_compute_layout_adds_no_stacked_copies_and_gathers_one_fused_shard(zero1, microbatches):
     """HLO guard. Against the split step, the fused step adds no top-level (unfused) concatenate or slice of a
     layer-stacked array (the gradient's split into halves and the compute copy's concatenation fuse into their
     neighbours) and no layer-stacked copy beyond the bytes of those it drops, and has at most its top-level copies,
     copied bytes and temporary memory. With ZeRO-1 each layer
     gathers one fused gate|up shard where the split step gathers two: one all-gather fewer per scanned layer (the
-    scan's body holds one layer's), the same elements."""
+    scan's body holds one layer's), the same elements. At K=4 the middle microbatches' scan holds them."""
+    batch = PADDED_BATCH if microbatches <= 2 else PADDED_BATCH_16
     compiled = {}
     with use_test_devices(4):
         mesh = _accumulation_mesh()
@@ -760,9 +780,9 @@ def test_w13_compute_layout_adds_no_stacked_copies_and_gathers_one_fused_shard(z
                     )
                 )(jax.random.key(0))
                 step = train._make_train_step(
-                    optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=zero1
+                    optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=microbatches, zero1=zero1
                 )
-                compiled[on] = step.lower(state, PADDED_BATCH).compile(compiler_options=NO_COMBINERS)
+                compiled[on] = step.lower(state, batch).compile(compiler_options=NO_COMBINERS)
     split, fused = compiled[False], compiled[True]
     split_hlo, fused_hlo = split.as_text(), fused.as_text()
 

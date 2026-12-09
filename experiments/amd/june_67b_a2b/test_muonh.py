@@ -117,18 +117,20 @@ def test_zero1_step_matches_the_unsharded_step_without_gathers(expert_normalizat
 
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize(
-    ("expert_normalization", "zero1", "in_kernel", "ema_beta"),
+    ("expert_normalization", "zero1", "in_kernel", "ema_beta", "microbatches"),
     [
-        ("all_experts", False, True, 0.9),
-        ("all_experts", True, False, None),
-        ("per_expert", False, False, None),
-        ("per_expert", True, True, 0.9),
+        ("all_experts", False, True, 0.9, 2),
+        ("all_experts", True, False, None, 2),
+        ("per_expert", False, False, None, 2),
+        ("per_expert", True, True, 0.9, 2),
+        ("per_expert", True, False, 0.9, 4),
     ],
 )
-def test_w13_compute_layout_steps_like_the_split_one(expert_normalization, zero1, in_kernel, ema_beta):
+def test_w13_compute_layout_steps_like_the_split_one(expert_normalization, zero1, in_kernel, ema_beta, microbatches):
     # MARIN_W13_PARAM fuses the expert gate|up weights only in the compute layout: MuonH still gets the split leaves
     # and orthogonalizes each half on its own, so two train steps (losses, parameters, momentum, EMA) match the split
-    # run bit for bit, with ZeRO-1, the in-kernel expert sums (XLA reference form) and the EMA on or off.
+    # run bit for bit, with ZeRO-1, the in-kernel expert sums (XLA reference form), the EMA on or off and, at K=4,
+    # the middle microbatches' scan.
     _run(
         f"""
         from experiments.amd.june_67b_a2b.test_train import assert_w13_matches_split
@@ -141,6 +143,8 @@ def test_w13_compute_layout_steps_like_the_split_one(expert_normalization, zero1
                 expert_normalization=ExpertNormalization({expert_normalization!r}),
             ).build(10)
 
-        assert_w13_matches_split(optimizer, zero1={zero1}, in_kernel={in_kernel}, ema_beta={ema_beta})
+        assert_w13_matches_split(
+            optimizer, zero1={zero1}, in_kernel={in_kernel}, ema_beta={ema_beta}, microbatches={microbatches}
+        )
         """
     )
