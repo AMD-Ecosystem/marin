@@ -9,7 +9,10 @@ import subprocess
 import sys
 import textwrap
 
+import numpy as np
 import pytest
+
+from experiments.june_tpu_67b_a2b.moe.packed_newton_schulz import plan_layout, spread_axes
 
 # experiments.grug.moe.optimizer registers the same optimizer names as the June module, and a test session can import
 # both, so each check runs in its own interpreter (as experiments/june_tpu_67b_a2b/moe/test_optimizer.py does).
@@ -147,4 +150,429 @@ def test_w13_compute_layout_steps_like_the_split_one(expert_normalization, zero1
             optimizer, zero1={zero1}, in_kernel={in_kernel}, ema_beta={ema_beta}, microbatches={microbatches}
         )
         """
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Packed dense Newton-Schulz (dense_orthogonalization="packed", experiments/june_tpu_67b_a2b/moe/packed_newton_schulz.py)
+
+_PACKED_PRELUDE = textwrap.dedent(
+    """
+    import logging
+    import re
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import PartitionSpec as P
+    from jax.sharding import reshard
+    from levanter.grug.sharding import compact_grug_mesh
+    from levanter.optim.grugmuon import _grug_scale_with_muon
+
+    from experiments.june_tpu_67b_a2b.moe import packed_newton_schulz as packed_ns
+    from experiments.june_tpu_67b_a2b.moe.optimizer import scale_with_grug_muonh
+
+    D = 128
+
+
+    def synthetic_tree(layers, offset, small_integers=False):
+        # June's dense MuonH shapes at a small width: square attention / shared-expert stacks, a k/v stack with the
+        # long side first, GatedNorm stacks in both orientations, top-level 2-D GatedNorms, a 2-D square leaf, and a
+        # None-padded slot where the wrapper leaves out the 4-D expert banks.
+        #
+        # XLA:CPU picks a reduction order per program (batch count, the producer's fusion), and the Frobenius
+        # normalization that starts Newton-Schulz rounds to bf16, where one flipped bit grows to about 1e-2 through
+        # the iterations. ``small_integers`` draws -1, 0 or 1, whose sums of squares are exact in any order (so are
+        # those of the momentum-0.5 directions built from them), which makes bitwise comparisons well defined.
+        shapes = {
+            "q": (layers, D, D), "o": (layers, D, D), "k": (layers, D, 32), "v": (layers, D, 32),
+            "gn_down": (layers, D, 8), "gn_up": (layers, 8, D), "top_down": (D, 8), "top_up": (8, D),
+            "square": (D, D),
+        }
+        key = jax.random.key(offset)
+        def draw(i, shape):
+            if small_integers:
+                return jax.random.randint(jax.random.fold_in(key, i), shape, -1, 2).astype(jnp.float32)
+            return jax.random.normal(jax.random.fold_in(key, i), shape)
+
+        tree = {k: draw(i, s) for i, (k, s) in enumerate(sorted(shapes.items()))}
+        tree["experts"] = None
+        return tree
+
+
+    def replicated(tree):
+        return jax.tree.map(lambda x: reshard(x, P()), tree)
+
+
+    def host(tree):
+        return jax.tree.map(lambda x: np.asarray(jax.device_get(x)), tree)
+
+
+    def run_steps(transform, grads, params, steps=3):
+        # ``steps`` updates, each applied before the next; the gradient changes every step. Returns the host
+        # (updates, momentum) of each step, the final momentum's shardings and the step's compiled HLO.
+        params, grads = replicated(params), replicated(grads)
+        state = jax.jit(transform.init)(params)
+        step = jax.jit(transform.update)
+        hlo = step.lower(grads, state, params).compile().as_text()
+        out = []
+        for i in range(steps):
+            g = jax.tree.map(lambda x: x * (1.0 + i), grads)
+            updates, state = step(g, state, params)
+            out.append((host(updates), host(state.momentum_buffer)))
+            params = jax.tree.map(lambda p, u: p + u, params, updates)
+        shardings = jax.tree.map(lambda x: x.sharding.spec, state.momentum_buffer)
+        return out, shardings, hlo
+
+
+    def assert_bitwise(a, b, what):
+        for (path, x), y in zip(jax.tree_util.tree_leaves_with_path(a), jax.tree.leaves(b), strict=True):
+            assert np.array_equal(x, y), (what, jax.tree_util.keystr(path), float(np.max(np.abs(x - y))))
+
+
+    def assert_close(a, b, what, tolerance=0.1):
+        # Relative Frobenius distance per leaf. One bf16 bit of the Newton-Schulz normalization moves a thin matrix's
+        # small singular values through the quintic's steep part five times: an 8 x 128 GatedNorm leaf moved by 4.4%
+        # between batch counts here, the other leaves by about 1e-5. A wrong matrix or orientation moves it by ~1.
+        for (path, x), y in zip(jax.tree_util.tree_leaves_with_path(a), jax.tree.leaves(b), strict=True):
+            distance = np.linalg.norm(x - y) / np.linalg.norm(y)
+            assert distance <= tolerance, (what, jax.tree_util.keystr(path), float(distance))
+
+
+    def assert_ulps(a, b, params, what, ulps=4):
+        # The hyperball's norms may reduce in another order (see packed_newton_schulz), which its cancelling
+        # ``new / |new| * |param| - param`` turns into a few ulps of the parameter: bound the update by that.
+        for (path, x), y, p in zip(jax.tree_util.tree_leaves_with_path(a), jax.tree.leaves(b), jax.tree.leaves(params)):
+            bound = ulps * np.spacing(np.float32(np.max(np.abs(p))))
+            assert np.max(np.abs(x - y)) <= bound, (what, jax.tree_util.keystr(path), float(np.max(np.abs(x - y))))
+
+
+    def collectives(hlo):
+        # (kind, element type, group size) of every all-gather / all-to-all / all-reduce in ``hlo``, whose replica
+        # groups XLA:CPU prints as the mesh and the axes each group spans.
+        found = []
+        for line in hlo.splitlines():
+            m = re.search(r"= \\(?(\\w+)\\[.*? (all-gather|all-to-all|all-reduce)(?:-start)?\\(", line)
+            if not m:
+                continue
+            groups = re.search(r"replica_groups=mesh\\[([^\\]]*)\\] \\{([^}]*)\\}", line)
+            size = None
+            if groups:
+                sizes = {k.strip("'"): int(v) for k, v in (item.split("=") for item in groups.group(1).split(","))}
+                size = int(np.prod([sizes[a.strip("'")] for a in groups.group(2).split(",")]))
+            found.append((m.group(2), m.group(1), size))
+        return found
+    """
+)
+
+
+def _run_on(devices: int, check: str) -> str:
+    env = (
+        'import os\nos.environ["JAX_PLATFORMS"] = "cpu"\n'
+        f'os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count={devices}"\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", env + _PACKED_PRELUDE + textwrap.dedent(check)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_split_remainder_layout_puts_no_pad_slot_across_nodes():
+    # June's dense MuonH groups at 2, 8 and 16 nodes of 8: the 130 square matrices split into floor(130 / S) per
+    # device over every node and a remainder over the node's 8 GPUs; k/v and GatedNorm stay in the node.
+    layers, d = 26, 2560
+    shapes = [(layers, d, d)] * 5 + [(layers, d, 640)] * 2 + [(layers, d, 128), (layers, 128, d)] * 2
+    shapes += [(d, 128), (128, d)] * 2
+    for replicas, square_slots in ((2, 9), (8, 3), (16, 2)):
+        mesh = {"replica_dcn": replicas, "data": 1, "expert": 8, "context": 1, "model": 1}
+        layout = plan_layout(shapes, ("replica_dcn", "expert"), ("expert",), mesh)
+        assert layout.size == 8 * replicas and layout.local_size == 8
+        square, kv, down, up = layout.groups
+        assert (square.n, kv.n, down.n, up.n) == (130, 52, 54, 54)
+        assert square.slots == square_slots and square.k_main == 130 // layout.size
+        assert kv.k_main == down.k_main == up.k_main == 0
+        for g in layout.groups:
+            table = layout.slot_table(g)
+            main, rest = table[:, : g.k_main], table[:, g.k_main :]
+            # Every matrix spread over the nodes is real, and owned once.
+            assert (main >= 0).all() and sorted(main.ravel()) == list(range(g.k_main * layout.size))
+            # Each node holds the remainder once; pad slots (-1) only in this node-local part.
+            for node in range(replicas):
+                owned = rest[node * 8 : (node + 1) * 8].ravel()
+                assert sorted(owned[owned >= 0]) == list(range(g.k_main * layout.size, g.n))
+    # Within the node everything is node-local, padded to 17 square matrices per GPU.
+    layout = plan_layout(shapes, ("expert",), ("expert",), {"replica_dcn": 2, "expert": 8})
+    assert [g.slots for g in layout.groups] == [17, 7, 7, 7]
+
+
+def test_spread_axes_follow_the_device_placement():
+    names = ("replica_dcn", "data", "expert", "context", "model")
+    devices = np.arange(16).reshape(2, 1, 8, 1, 1)
+    mesh = dict(zip(names, devices.shape, strict=True))
+    by_node = {d: d // 8 for d in range(16)}.__getitem__
+    assert spread_axes(mesh, "intra_node", devices, by_node) == (("expert",), ("expert",))
+    assert spread_axes(mesh, "all", devices, by_node) == (("replica_dcn", "expert"), ("expert",))
+    # A layout whose expert groups straddle two hosts: intra_node refuses it, all spreads over the replicas only.
+    straddling = {d: d % 2 for d in range(16)}.__getitem__
+    with pytest.raises(ValueError, match="span hosts"):
+        spread_axes(mesh, "intra_node", devices, straddling)
+    assert spread_axes(mesh, "all", devices, straddling) == (("replica_dcn",), ())
+    # A context axis whose groups span hosts is left out; a node-local one is spread over.
+    devices = np.arange(16).reshape(1, 1, 4, 4, 1)
+    mesh = dict(zip(names, devices.shape, strict=True))
+    context_across = {d: d % 4 // 2 for d in range(16)}.__getitem__
+    assert spread_axes(mesh, "intra_node", devices, context_across) == (("expert",), ("expert",))
+    assert spread_axes(mesh, "intra_node", devices, lambda d: 0) == (("expert", "context"), ("expert", "context"))
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("replicas", [2, 8])
+@pytest.mark.parametrize("scope", ["intra_node", "all"])
+def test_packed_newton_schulz_matches_each_matrix_bitwise(replicas, scope):
+    # Every packed matrix's Newton-Schulz output is the replicated path's, bit for bit, with remainders on both
+    # parts (2L + 1 square matrices over S = 8 or 8R devices), a zero-gradient layer and every orientation. Small
+    # integer inputs keep the normalization's reduction order out of it (``synthetic_tree``).
+    _run_on(
+        8 * replicas,
+        f"""
+        mesh = compact_grug_mesh(expert_axis_size=8, replica_axis_size={replicas})
+        layers = 4 * {replicas} + 1
+        grads, params = synthetic_tree(layers, 0, small_integers=True), synthetic_tree(layers, 1, small_integers=True)
+        grads["q"] = grads["q"].at[1].set(0.0)
+        with jax.set_mesh(mesh):
+            grads, params = replicated(grads), replicated(params)
+            names = [k for k in sorted(grads) if grads[k] is not None]
+            plan = packed_ns.make_plan([grads[k] for k in names], {scope!r}, False)
+            square = plan.layout.groups[[g.shape for g in plan.layout.groups].index((D, D))]
+            assert square.n == 2 * layers + 1 and square.k_rest == 1, square
+            out = jax.jit(
+                lambda g, p: packed_ns.packed_directions(
+                    plan, g, p, 0.02, steps=5, eps=1e-8, coefficient_type="quintic"
+                )
+            )([grads[k] for k in names], [params[k] for k in names])
+            muon = _grug_scale_with_muon(momentum=0.0, nesterov=False, muon_eps=1e-8)
+            reference = jax.jit(lambda g, p: muon.update(g, muon.init(p), p)[0])(grads, params)
+        for name, (u, _) in zip(names, out):
+            scaled = np.asarray(u.astype(jnp.float32) * packed_ns.shape_scale(grads[name].shape[-2:]))
+            assert np.array_equal(scaled, np.asarray(reference[name])), name
+        assert np.all(np.asarray(out[names.index("q")][0][1]) == 0)
+        """,
+    )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    ("replicas", "scope", "zero"),
+    [(2, "intra_node", True), (2, "all", True), (2, "all", False), (8, "intra_node", True), (8, "all", True)],
+)
+def test_packed_muonh_steps_match_the_replicated_steps(replicas, scope, zero):
+    # Three MuonH steps (momentum, Nesterov, Newton-Schulz, shape scale, hyperball), applied in turn. The momentum is
+    # bitwise the replicated path's, sharded over the spread devices with ZeRO-dense. With small integer inputs and
+    # momentum 0.5 (exact Newton-Schulz inputs, ``synthetic_tree``) the updates are within the hyperball norms'
+    # reduction-order ulps; with June's momentum on normal draws, within the bf16 Newton-Schulz's 1-bit sensitivity
+    # (``assert_close``).
+    _run_on(
+        8 * replicas,
+        f"""
+        mesh = compact_grug_mesh(expert_axis_size=8, replica_axis_size={replicas})
+        layers = 4 * {replicas} + 1
+        packed_settings = dict(dense_orthogonalization="packed", dense_ns_scope={scope!r}, dense_zero={zero})
+        for small_integers, momentum in ((True, 0.5), (False, 0.95)):
+            grads = synthetic_tree(layers, 0, small_integers)
+            params = synthetic_tree(layers, 1, small_integers)
+            grads["q"] = grads["q"].at[1].set(0.0)
+            with jax.set_mesh(mesh):
+                reference, _, reference_hlo = run_steps(
+                    scale_with_grug_muonh(momentum=momentum, learning_rate=0.02), grads, params
+                )
+                transform = scale_with_grug_muonh(momentum=momentum, learning_rate=0.02, **packed_settings)
+                packed, momentum_specs, hlo = run_steps(transform, grads, params)
+            for (ref_updates, ref_momentum), (updates, momentum_buffer) in zip(reference, packed, strict=True):
+                assert_bitwise(momentum_buffer, ref_momentum, "momentum")
+                if small_integers:
+                    assert_ulps(updates, ref_updates, params, "update")
+                else:
+                    assert_close(updates, ref_updates, "update")
+        axes = ("replica_dcn", "expert") if {scope!r} == "all" else "expert"
+        if {zero}:
+            assert momentum_specs["q"] == P(None, None, axes) and momentum_specs["k"] == P(None, axes, None)
+        else:
+            assert all(e is None for e in momentum_specs["q"]) and all(e is None for e in momentum_specs["k"])
+        assert momentum_specs["experts"] is None
+
+        # Only 16-bit collectives: no f32 gather.
+        found = collectives(hlo)
+        assert not collectives(reference_hlo), collectives(reference_hlo)
+        gathers = [c for c in found if c[0] == "all-gather"]
+        assert all(c[1] == "u16" for c in found), found
+        local, spread = 8, 8 * {replicas}
+        if {scope!r} == "intra_node":
+            # One gather inside each node.
+            assert [c[2] for c in gathers] == [local], found
+        else:
+            # The square group's main part over every device, the rest inside the node.
+            assert sorted(c[2] for c in gathers) == [local, spread], found
+        to_all = [c for c in found if c[0] == "all-to-all"]
+        # ZeRO-dense hands each owner its matrices with one all-to-all per group, over all the spread devices.
+        assert len(to_all) == (4 if {zero} else 0), found
+        assert all(c[2] == (local if {scope!r} == "intra_node" else spread) for c in to_all), found
+        """,
+    )
+
+
+@pytest.mark.timeout(600)
+def test_packed_falls_back_to_replicated_with_a_data_axis():
+    # FSDP (data > 1) shards the dense leaves; the packed layout is not designed for that, so the replicated path
+    # runs, bit for bit, and a warning says so.
+    out = _run_on(
+        4,
+        """
+        mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=1)
+        assert mesh.shape["data"] == 2
+        grads, params = synthetic_tree(3, 0), synthetic_tree(3, 1)
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logging.getLogger(packed_ns.__name__).addHandler(handler)
+        with jax.set_mesh(mesh):
+            reference, _, _ = run_steps(scale_with_grug_muonh(learning_rate=0.02), grads, params, steps=2)
+            transform = scale_with_grug_muonh(learning_rate=0.02, dense_orthogonalization="packed")
+            packed, specs, hlo = run_steps(transform, grads, params, steps=2)
+        for (ref_updates, ref_momentum), (updates, momentum) in zip(reference, packed, strict=True):
+            assert_bitwise(momentum, ref_momentum, "momentum")
+            assert_bitwise(updates, ref_updates, "update")
+        assert not any(c[1] == "u16" for c in collectives(hlo))
+        assert any("data axis > 1" in r.getMessage() for r in records), [r.getMessage() for r in records]
+        print("ok")
+        """,
+    )
+    assert "ok" in out
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("scope", ["intra_node", "all"])
+def test_june_muonh_step_with_packed_dense_newton_schulz(scope):
+    # Three steps of June's MuonH (GrugMoeMuonHConfig) on the AMD copy's tree with ZeRO-1: the 4-D expert banks
+    # (hero path) and every optimizer state are bitwise those of the replicated dense path, the dense updates are
+    # within the Newton-Schulz's 1-bit sensitivity, and the dense momentum is sharded over the spread devices.
+    _run_on(
+        4,
+        f"""
+        import optax
+
+        from experiments.amd.june_67b_a2b import model as amd
+        from experiments.amd.june_67b_a2b.parallel import zero1_sharded
+        from experiments.amd.june_67b_a2b.test_train import CONFIG
+        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+        mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)
+
+
+        def run(dense):
+            config = GrugMoeMuonHConfig(
+                learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization=dense,
+                dense_ns_scope={scope!r},
+            )
+            transform = config.build(num_train_steps=10)
+            with jax.set_mesh(mesh):
+                params = zero1_sharded(amd.Transformer.init(CONFIG, key=jax.random.PRNGKey(0)))
+                mask = config.create_mask(params)
+                state = jax.jit(transform.init)(params)
+                step = jax.jit(transform.update)
+                out = []
+                for i in range(3):
+                    grads = jax.tree.map(
+                        lambda p: jax.random.normal(jax.random.key(i), p.shape, p.dtype, out_sharding=p.sharding), params
+                    )
+                    updates, state = step(grads, state, params)
+                    out.append((host(updates), host(state)))
+                    params = optax.apply_updates(params, updates)
+                specs = [x.sharding.spec for x in jax.tree.leaves(state)]
+            return out, mask, specs
+
+
+        reference, mask, reference_specs = run("replicated")
+        packed, _, packed_specs = run("packed")
+        dense = [m == "muonh" for m in jax.tree.leaves(mask)]
+        ndims = [x.ndim for x in jax.tree.leaves(reference[0][0])]
+        for (ref_updates, ref_state), (updates, state) in zip(reference, packed, strict=True):
+            assert_bitwise(state, ref_state, "optimizer state")
+            for x, y, d, nd in zip(jax.tree.leaves(updates), jax.tree.leaves(ref_updates), dense, ndims, strict=True):
+                if d and nd in (2, 3):
+                    assert np.linalg.norm(x - y) <= 0.1 * np.linalg.norm(y)
+                else:
+                    assert np.array_equal(x, y)
+        axes = ("replica_dcn", "expert") if {scope!r} == "all" else ("expert",)
+        changed = [(a, b) for a, b in zip(reference_specs, packed_specs) if a != b]
+        assert changed and all(any(e in (axes, axes[0]) for e in b) for _, b in changed), changed
+        """,
+    )
+
+
+@pytest.mark.timeout(900)
+def test_checkpoints_restore_across_dense_orthogonalizations(tmp_path):
+    # The packed path changes only the dense momentum's sharding (ZeRO-dense): a checkpoint saved with either
+    # setting restores with the other, into the restoring run's shardings, with the saved values, and trains on.
+    _run_on(
+        4,
+        f"""
+        from levanter.checkpoint import load_checkpoint, save_checkpoint
+
+        from experiments.amd.june_67b_a2b import train
+        from experiments.amd.june_67b_a2b.test_train import ACCUMULATION_CONFIG, MIXED_POLICY, PADDED_BATCH
+        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+        mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)
+
+
+        def build(dense):
+            optimizer = GrugMoeMuonHConfig(
+                learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization=dense,
+                dense_ns_scope="all",
+            ).build(10)
+            initial = jax.jit(
+                lambda k: train.initial_state(
+                    ACCUMULATION_CONFIG, optimizer=optimizer, mp=MIXED_POLICY, key=k, ema_beta=None, zero1=True
+                )
+            )
+            step = train._make_train_step(
+                optimizer, MIXED_POLICY, z_loss_weight=1e-3, ema_beta=None, microbatches=2, zero1=True
+            )
+            return initial, step
+
+
+        def shardings(state):
+            return [x.sharding for x in jax.tree.leaves(train._checkpointed(state).opt_state)]
+
+
+        with jax.set_mesh(mesh):
+            runs = {{dense: build(dense) for dense in ("replicated", "packed")}}
+            exemplars = {{dense: initial(jax.random.key(0)) for dense, (initial, _) in runs.items()}}
+            assert shardings(exemplars["replicated"]) != shardings(exemplars["packed"])
+            for saved_with, restored_with in (("replicated", "packed"), ("packed", "replicated")):
+                _, step = runs[saved_with]
+                state = runs[saved_with][0](jax.random.key(0))
+                for _ in range(2):
+                    state, _, _ = step(state, PADDED_BATCH)
+                path = str({str(tmp_path)!r}) + "/" + saved_with
+                save_checkpoint(train._checkpointed(state), step=2, checkpoint_path=path)
+                saved = host(train._checkpointed(state))
+                exemplar = exemplars[restored_with]
+                restored = load_checkpoint(train._checkpointed(exemplar), path, mesh=mesh)
+                assert jax.tree.structure(restored) == jax.tree.structure(train._checkpointed(exemplar))
+                assert shardings(restored) == shardings(exemplar)
+                assert_bitwise(host(restored), saved, "restored state")
+                restored = train.rebuilt_compute_params(restored, MIXED_POLICY, train.compute_shardings(exemplar))
+                # The next step's loss reads the restored parameters only; the step after reads the restored run's
+                # update.
+                losses = {{}}
+                for name, (s, run_step) in (("saved", (state, step)), ("restored", (restored, runs[restored_with][1]))):
+                    losses[name] = []
+                    for _ in range(2):
+                        s, metrics, _ = run_step(s, PADDED_BATCH)
+                        losses[name].append(float(metrics["train/loss"]))
+                assert losses["saved"][0] == losses["restored"][0], losses
+                assert abs(losses["saved"][1] - losses["restored"][1]) <= 1e-3 * abs(losses["saved"][1]), losses
+        """,
     )

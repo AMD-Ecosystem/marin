@@ -6,14 +6,25 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 import optax
+from jax.sharding import reshard
 from levanter.optim.config import OptimizerConfig
 from levanter.optim.grugmuon import _grug_scale_with_muon
+from levanter.optim.muon import ScaleByMuonState
 from levanter.optim.util import CoefficientType
 from levanter.utils.jax_utils import leaf_key_paths
 
 from experiments.grug.moe_hero_ep.optimizer import ExpertNormalization
 from experiments.grug.moe_hero_ep.optimizer import scale_with_grug_muonh as scale_with_hero_muonh
 from experiments.june_tpu_67b_a2b.moe.adamh import scale_by_adamh
+from experiments.june_tpu_67b_a2b.moe.packed_newton_schulz import (
+    DenseOrthogonalization,
+    PackedPlan,
+    PackedScope,
+    hyperball_delta,
+    make_plan,
+    packed_directions,
+    shape_scale,
+)
 
 
 def _target_named_sharding(array) -> jax.sharding.NamedSharding | None:
@@ -102,8 +113,19 @@ def scale_with_grug_muonh(
     muon_eps: float = 1e-8,
     learning_rate: float = 0.02,
     coefficient_type: CoefficientType = "quintic",
+    dense_orthogonalization: DenseOrthogonalization = "replicated",
+    dense_ns_scope: PackedScope = "intra_node",
+    dense_zero: bool = True,
 ) -> optax.GradientTransformation:
-    """MuonH transform for raw Grug arrays with matrix-shaped trailing dims."""
+    """MuonH transform for raw Grug arrays with matrix-shaped trailing dims.
+
+    ``dense_orthogonalization="packed"`` spreads the 2-D and 3-D leaves' Newton-Schulz over the mesh
+    (``packed_newton_schulz``) over ``dense_ns_scope``'s axes; with ``dense_zero`` their momentum is also stored and
+    updated sharded over those axes (ZeRO-dense). Each matrix's owner also computes its hyperball norms. Other leaves,
+    and meshes the packed layout does not cover, take the replicated path. The state is ``ScaleByMuonState`` either
+    way, so checkpoints restore across the two."""
+    if dense_orthogonalization not in ("replicated", "packed"):
+        raise ValueError(f"Unknown dense_orthogonalization={dense_orthogonalization!r}")
     muon_transform = _grug_scale_with_muon(
         momentum=momentum,
         nesterov=nesterov,
@@ -113,18 +135,97 @@ def scale_with_grug_muonh(
         coefficient_type=coefficient_type,
     )
 
+    def replicated_update(updates, state, params):
+        muon_updates, next_state = muon_transform.update(updates, state, params)
+        return _scale_invariant_hyperball_updates(params, muon_updates, learning_rate), next_state
+
+    if dense_orthogonalization == "replicated":
+
+        def update_fn(updates, state, params=None):
+            if params is None:
+                raise ValueError("scale_with_grug_muonh requires params for norm-preserving updates")
+            return replicated_update(updates, state, params)
+
+        return optax.GradientTransformation(muon_transform.init, update_fn)
+
+    def plan_for(tree) -> PackedPlan | None:
+        return make_plan(jax.tree.leaves(tree, is_leaf=_is_none), dense_ns_scope, dense_zero)
+
     def init_fn(params):
-        return muon_transform.init(params)
+        state = muon_transform.init(params)
+        plan = plan_for(params)
+        if plan is None or not plan.zero:
+            return state
+        return ScaleByMuonState(momentum_buffer=_with_momentum_layout(plan, state.momentum_buffer))
 
     def update_fn(updates, state, params=None):
         if params is None:
             raise ValueError("scale_with_grug_muonh requires params for norm-preserving updates")
+        plan = plan_for(params)
+        if plan is None:
+            return replicated_update(updates, state, params)
 
-        muon_updates, next_state = muon_transform.update(updates, state, params)
-        muonh_updates = _scale_invariant_hyperball_updates(params, muon_updates, learning_rate)
-        return muonh_updates, next_state
+        g_leaves, treedef = jax.tree.flatten(updates, is_leaf=_is_none)
+        m_leaves = treedef.flatten_up_to(state.momentum_buffer)
+        p_leaves = treedef.flatten_up_to(params)
+        packed = [i for i, flag in enumerate(plan.packed) if flag and g_leaves[i] is not None]
+        assert len(packed) == sum(plan.packed), "updates and params disagree on the packed leaves"
+
+        # Leaves the packed path does not take (none on June's tree) go through the replicated transform.
+        def others(leaves):
+            return treedef.unflatten([None if i in packed else x for i, x in enumerate(leaves)])
+
+        other_updates, other_state = replicated_update(
+            others(g_leaves), ScaleByMuonState(momentum_buffer=others(m_leaves)), others(p_leaves)
+        )
+        out_updates = treedef.flatten_up_to(other_updates)
+        out_momentum = treedef.flatten_up_to(other_state.momentum_buffer)
+
+        # grugmuon.py's momentum and Nesterov arithmetic, on the ZeRO-dense slab when the momentum is sharded.
+        directions = []
+        for i in packed:
+            g, m = g_leaves[i], m_leaves[i]
+            if plan.zero:
+                spec = plan.slab_spec(g.shape)
+                g, m = reshard(g, spec), reshard(m, spec)
+            else:
+                m = reshard(m, jax.typeof(p_leaves[i]).sharding.spec)
+            buf = momentum * m + g
+            out_momentum[i] = buf
+            directions.append(momentum * buf + g if nesterov else buf)
+
+        packed_params = [p_leaves[i] for i in packed]
+        gathered = packed_directions(
+            plan,
+            directions,
+            packed_params,
+            learning_rate,
+            steps=steps,
+            eps=muon_eps,
+            coefficient_type=coefficient_type,
+        )
+        for i, param, (u, norms) in zip(packed, packed_params, gathered, strict=True):
+            # grugmuon.py's shape scale, in f32, then June's hyperball with the owner's norms.
+            u = u.astype(param.dtype) * shape_scale(param.shape[-2:])
+            if param.ndim == 2:
+                pn, un, npn = (norms[k] for k in range(3))
+            else:
+                pn, un, npn = (norms[:, k, None, None] for k in range(3))
+            out_updates[i] = hyperball_delta(param, u, pn, un, npn, learning_rate)
+        return treedef.unflatten(out_updates), ScaleByMuonState(momentum_buffer=treedef.unflatten(out_momentum))
 
     return optax.GradientTransformation(init_fn, update_fn)
+
+
+def _is_none(x) -> bool:
+    return x is None
+
+
+def _with_momentum_layout(plan: PackedPlan, momentum_buffer):
+    """The ZeRO-dense momentum: each packed leaf sharded over the spread axes along its long dimension."""
+    leaves, treedef = jax.tree.flatten(momentum_buffer, is_leaf=_is_none)
+    leaves = [reshard(x, plan.slab_spec(x.shape)) if flag else x for x, flag in zip(leaves, plan.packed, strict=True)]
+    return treedef.unflatten(leaves)
 
 
 @OptimizerConfig.register_subclass("grug_moe_adamh_v2")
@@ -253,6 +354,16 @@ class GrugMoeMuonHConfig(OptimizerConfig):
     expert_normalization: ExpertNormalization = ExpertNormalization.ALL_EXPERTS
     """Frobenius sphere of the layer-stacked expert banks: one per layer (``all_experts``), as the June 67B run
     trained, or one per expert (``per_expert``), as each layer's expert bank gets without stacking."""
+    dense_orthogonalization: DenseOrthogonalization = "replicated"
+    """Newton-Schulz of the 2-D / 3-D MuonH leaves: on every device (``replicated``), or packed by shape and spread
+    over the devices, each orthogonalizing whole matrices, with one 16-bit all-gather to return them (``packed``;
+    ``packed_newton_schulz``)."""
+    dense_ns_scope: PackedScope = "intra_node"
+    """With ``packed``: spread within a node (``intra_node``: ``expert``, and ``context`` if node-local) or over every
+    node too (``all``: adds ``replica_dcn``)."""
+    dense_zero: bool = True
+    """With ``packed``: also store and update the dense momentum sharded over the spread devices (ZeRO-dense). Only
+    the shardings change; checkpoints restore across ``replicated`` and ``packed``."""
 
     def build(self, num_train_steps):
         n = self.schedule_num_train_steps_override or num_train_steps
@@ -272,7 +383,12 @@ class GrugMoeMuonHConfig(OptimizerConfig):
                     learning_rate=learning_rate,
                     coefficient_type=self.coefficient_type,
                 )
-                generic = scale_with_grug_muonh(**common)
+                generic = scale_with_grug_muonh(
+                    **common,
+                    dense_orthogonalization=self.dense_orthogonalization,
+                    dense_ns_scope=self.dense_ns_scope,
+                    dense_zero=self.dense_zero,
+                )
                 # Levanter's generic Newton-Schulz passes 4-D directions through unorthogonalised.
                 hero = scale_with_hero_muonh(**common, use_syrk=False, expert_normalization=self.expert_normalization)
 
