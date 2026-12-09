@@ -60,7 +60,7 @@ from levanter.tracker.json_logger import JsonLoggerConfig
 from levanter.tracker.wandb import WandbConfig
 from rigging.log_setup import configure_logging
 
-from experiments.amd.june_67b_a2b.model import W13_PARAM_ENV, w13_param
+from experiments.amd.june_67b_a2b.model import W13_PARAM_ENV, w13_model_axis_check, w13_param
 from experiments.amd.june_67b_a2b.run_config import (
     StepTimes,
     add_run_arguments,
@@ -305,9 +305,6 @@ def trackers(args: argparse.Namespace, run_id: str) -> TrackerConfig | tuple[Tra
 
 
 def build_run_config(args: argparse.Namespace) -> GrugRunConfig:
-    if w13_param():
-        # One fused gate|up leaf changes MuonH's per-matrix step and the checkpoint layout; neither is handled here.
-        raise ValueError(f"{W13_PARAM_ENV}=1 is for the synthetic benchmark only; unset it for real-data training")
     model, default_mp = build_model(args)
     if args.vocab_size is not None:
         model = dataclasses.replace(model, vocab_size=args.vocab_size)
@@ -355,18 +352,22 @@ def build_run_config(args: argparse.Namespace) -> GrugRunConfig:
         # None resumes from this run id's latest checkpoint under --checkpoint-dir, if there is one.
         load_checkpoint=None if checkpointing else False,
     )
+    grug_trainer = build_grug_trainer(
+        args,
+        trainer,
+        save_checkpoints=checkpointing,
+        data_seed=args.data_seed,
+        z_loss_weight=args.z_loss_weight,
+    )
+    # MARIN_W13_PARAM fuses only the compute layout: every optimizer and the checkpoints see the split gate/up leaves.
+    # A model axis would shard the fused 2I dimension, which it does not support.
+    w13_model_axis_check(grug_trainer.model_axis_size)
     return GrugRunConfig(
         model=model,
         data=data,
         resources=ResourceConfig(),
         optimizer=optimizer_config(args, batch_size=batch_size, seq_len=seq_len, hidden_dim=model.hidden_dim),
-        trainer=build_grug_trainer(
-            args,
-            trainer,
-            save_checkpoints=checkpointing,
-            data_seed=args.data_seed,
-            z_loss_weight=args.z_loss_weight,
-        ),
+        trainer=grug_trainer,
         eval=eval_config(args, batch_size, compute_bpb=True),
     )
 
@@ -400,6 +401,11 @@ def main() -> None:
     log_model_flops(flops_per_example, flops_summary)
     if jax.process_index() == 0:
         logger.info("optimizer: %s", config.optimizer)
+        if w13_param():
+            logger.info(
+                "%s=1: W13 param: fused compute layout (parameters, optimizer state and checkpoints split)",
+                W13_PARAM_ENV,
+            )
     step_times = StepTimes(config.eval, trainer.num_train_steps)
     last = LastLoss()
     _run_grug_local(config, step_hooks=[step_times, last])

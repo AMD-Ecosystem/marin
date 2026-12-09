@@ -22,7 +22,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
-from experiments.amd.june_67b_a2b import slurm_train, synthetic_benchmark
+from experiments.amd.june_67b_a2b import model, slurm_train, synthetic_benchmark
 from experiments.june_tpu_67b_a2b.moe.train import GrugEvalConfig, build_train_dataset, build_train_loader
 
 SEQ_LEN = 4096
@@ -125,6 +125,26 @@ def test_lr_schedule_ends_at_the_token_budget(tmp_path, optimizer, extra):
     assert np.all(np.diff(lrs[2 : steps + 1]) < 0)
     assert lrs[steps] == pytest.approx(floor) and lrs[steps - 1] > floor
     assert lrs[steps + 1] == pytest.approx(floor)
+
+
+def test_w13_compute_layout_trains_with_muonh_but_not_on_a_model_axis(tmp_path, monkeypatch):
+    # MARIN_W13_PARAM fuses only the compute layout, so real-data runs take it with any optimizer (MuonH included);
+    # a model axis would shard the fused 2I dimension, so it is refused there.
+    monkeypatch.setenv(model.W13_PARAM_ENV, "1")
+    argv = train_argv(tmp_path, 8 * 4096, *SMALL_STEP, "--train-tokens", str(4 * 4096), "--optimizer", "muonh")
+    run = slurm_train.build_run_config(slurm_train.parse_args(argv))
+    assert run.trainer.model_axis_size == 1
+
+    build_grug_trainer = slurm_train.build_grug_trainer
+    monkeypatch.setattr(
+        slurm_train,
+        "build_grug_trainer",
+        lambda *a, **k: dataclasses.replace(build_grug_trainer(*a, **k), model_axis_size=2),
+    )
+    with pytest.raises(ValueError, match="model axis of 1"):
+        slurm_train.build_run_config(slurm_train.parse_args(argv))
+    monkeypatch.setenv(model.W13_PARAM_ENV, "0")
+    assert slurm_train.build_run_config(slurm_train.parse_args(argv)).trainer.model_axis_size == 2
 
 
 def test_budget_beyond_the_cache_is_refused(tmp_path):
