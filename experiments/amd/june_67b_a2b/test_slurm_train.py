@@ -198,6 +198,18 @@ def test_benchmark_times_the_run_optimizer(tmp_path):
     assert isinstance(muonh, GrugMoeMuonHConfig) and muonh.dense_orthogonalization == "packed"
 
 
+def test_benchmark_times_muonh_with_the_w13_compute_layout(monkeypatch):
+    # MARIN_W13_PARAM fuses only the compute layout, so the benchmark's MuonH (packed dense Newton-Schulz included) is
+    # the same optimizer with it on: MuonH still steps the split gate and up halves.
+    argv = [*BEST7_ARGV, "--steps", "3", "--run-id", "bench", "--optimizer", "muonh", "--muonh-dense-ns", "packed"]
+    configs = {}
+    for w13 in ("0", "1"):
+        monkeypatch.setenv(model.W13_PARAM_ENV, w13)
+        configs[w13] = synthetic_benchmark.build_run_config(synthetic_benchmark.parse_args(argv)).optimizer
+    assert configs["1"] == configs["0"]
+    assert isinstance(configs["1"], GrugMoeMuonHConfig) and configs["1"].dense_orthogonalization == "packed"
+
+
 def test_budget_beyond_the_cache_is_refused(tmp_path):
     argv = train_argv(tmp_path, 4 * 4096 + 100, *SMALL_STEP, "--train-tokens", str(5 * 4096), "--optimizer", "muonh")
     with pytest.raises(ValueError, match="allow-data-repeat"):

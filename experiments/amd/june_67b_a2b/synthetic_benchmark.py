@@ -42,7 +42,6 @@ from levanter.tracker.json_logger import JsonLoggerConfig
 from rigging.log_setup import configure_logging
 
 from experiments.amd.june_67b_a2b import slurm_train
-from experiments.amd.june_67b_a2b.model import W13_PARAM_ENV, w13_param
 from experiments.amd.june_67b_a2b.run_config import (
     StepTimes,
     add_run_arguments,
@@ -88,9 +87,6 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
         slurm_train.check_muonh_arguments(args)
         learning_rate = ADAMW_LEARNING_RATE if args.learning_rate is None else args.learning_rate
         return AdamConfig(learning_rate=learning_rate, warmup=0.0)
-    if w13_param():
-        # One fused gate|up leaf would be orthogonalized as one matrix, not as MuonH's two halves.
-        raise ValueError(f"{W13_PARAM_ENV}=1 is not supported with --optimizer muonh")
     budget = argparse.Namespace(
         **vars(args), train_tokens=args.steps * batch_size * seq_len, warmup=0.0, min_lr_ratio=None
     )
