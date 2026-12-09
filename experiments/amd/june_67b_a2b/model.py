@@ -239,9 +239,13 @@ def _split_gate_up(expert_mlp: MoEExpertMlp) -> MoEExpertMlp:
         return expert_mlp
     fused = expert_mlp.w_gate_up
     half = fused.shape[-1] // 2
-    # Static slices of the last dimension: a ``[..., :half]`` index raises on an explicitly sharded array.
+    # Static slices of the last dimension: a ``[..., :half]`` index raises on an explicitly sharded array. The up half
+    # is sliced from the fused array through an ``optimization_barrier`` (the same buffer, no copy): XLA then sees two
+    # values, so it does not join the two halves' consumers into one multi-output fusion. Under MuonH that fusion
+    # held both halves' momentum updates and Nesterov norms, and XLA:GPU updates a reduction fusion's operand in place
+    # only along its first reduction, so copy insertion copied the w_up momentum buffer ([L, E, D, I] f32) every step.
     w_gate = jax.lax.slice_in_dim(fused, 0, half, axis=-1)
-    w_up = jax.lax.slice_in_dim(fused, half, 2 * half, axis=-1)
+    w_up = jax.lax.slice_in_dim(jax.lax.optimization_barrier(fused), half, 2 * half, axis=-1)
     return dataclasses.replace(expert_mlp, w_gate=w_gate, w_up=w_up, w_gate_up=None)
 
 
