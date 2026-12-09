@@ -403,8 +403,10 @@ def main() -> None:
         logger.info("optimizer: %s", config.optimizer)
         if w13_param():
             logger.info(
-                "%s=1: W13 param: fused compute layout (parameters, optimizer state and checkpoints split)",
+                "%s=1: W13 param: fused compute layout only, under every optimizer (%s); the optimizer, its state, the "
+                "parameters and checkpoints see the split w_gate/w_up",
                 W13_PARAM_ENV,
+                type(config.optimizer).__name__,
             )
     step_times = StepTimes(config.eval, trainer.num_train_steps)
     last = LastLoss()
