@@ -9,6 +9,11 @@ tokens, so the loss cannot fall below ln(vocab_size). No checkpoint is written. 
 front and ends with the median step time from step 2 on, tokens/s, model TFLOP/s and MFU, the median wall step
 (the time between consecutive steps' hooks, host work included), then each device's peak memory.
 
+Fork overlay: ``--optimizer muonh`` times June's MuonH instead of flat Adam, built as ``slurm_train.py`` builds it
+for a budget of the benchmark's steps (``slurm_train.optimizer_config``, no warmup, the ``--muonh-dense-*`` options);
+``--learning-rate`` then replaces the heuristic's MuonH LR. The default ``--optimizer adamw`` is Adam at
+``--learning-rate`` (3e-4), as before.
+
 Fork overlay: with ``--eval-every N`` every N-th step from step 0 (and the last) also runs a forward-only held-out loss
 (the step eval) on ``--eval-microbatches`` microbatches of separate random sequences (seed 1), so its loss is
 about ln(vocab_size). The headline then covers the train-only steps, and a further line gives the eval steps' cost.
@@ -32,10 +37,12 @@ from fray.cluster import ResourceConfig
 from levanter.checkpoint import CheckpointerConfig
 from levanter.data.dataset import ListAsyncDataset
 from levanter.data.text.datasets import DirectDatasetComponent, LmDataConfig
-from levanter.optim.config import AdamConfig
+from levanter.optim.config import AdamConfig, OptimizerConfig
 from levanter.tracker.json_logger import JsonLoggerConfig
 from rigging.log_setup import configure_logging
 
+from experiments.amd.june_67b_a2b import slurm_train
+from experiments.amd.june_67b_a2b.model import W13_PARAM_ENV, w13_param
 from experiments.amd.june_67b_a2b.run_config import (
     StepTimes,
     add_run_arguments,
@@ -56,20 +63,44 @@ from experiments.june_tpu_67b_a2b.moe.train import _compute_flops
 # The training examples' seed and the held-out ones': no held-out sequence is a training sequence.
 TRAIN_SEED = 0
 EVAL_SEED = 1
+ADAMW_LEARNING_RATE = 3e-4
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_run_arguments(parser)
     parser.add_argument("--steps", type=int, default=20)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--optimizer", choices=("adamw", "muonh"), default="adamw")
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        help=f"Peak LR (default: {ADAMW_LEARNING_RATE} for adamw; MoeMuonHHeuristic's for muonh).",
+    )
+    slurm_train.add_muonh_arguments(parser)
     parser.add_argument("--log-dir", type=Path, default=Path("logs/amd-june-synthetic"))
     parser.add_argument("--run-id", help="Run id under --log-dir (default: size and timestamp).")
     return parser.parse_args(argv)
 
 
+def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int, hidden_dim: int) -> OptimizerConfig:
+    """Flat Adam, or ``slurm_train``'s MuonH for a budget of ``--steps`` steps with no warmup."""
+    if args.optimizer == "adamw":
+        if args.muonh_dense_ns != "replicated":
+            raise ValueError("--muonh-dense-ns is a MuonH option; --optimizer adamw has no Newton-Schulz")
+        learning_rate = ADAMW_LEARNING_RATE if args.learning_rate is None else args.learning_rate
+        return AdamConfig(learning_rate=learning_rate, warmup=0.0)
+    if w13_param():
+        # One fused gate|up leaf would be orthogonalized as one matrix, not as MuonH's two halves.
+        raise ValueError(f"{W13_PARAM_ENV}=1 is not supported with --optimizer muonh")
+    budget = argparse.Namespace(
+        **vars(args), train_tokens=args.steps * batch_size * seq_len, warmup=0.0, min_lr_ratio=None
+    )
+    return slurm_train.optimizer_config(budget, batch_size=batch_size, seq_len=seq_len, hidden_dim=hidden_dim)
+
+
 def build_run_config(args: argparse.Namespace) -> GrugRunConfig:
-    """The benchmark's run: the command line's model and mesh on fresh random tokens, flat Adam, no checkpoints."""
+    """The benchmark's run: the command line's model and mesh on fresh random tokens, the chosen optimizer (flat Adam
+    by default), no checkpoints."""
     model, default_mp = build_model(args)
     batch_size = global_batch_size(args)
     if args.steps * batch_size >= 2**16:
@@ -102,7 +133,7 @@ def build_run_config(args: argparse.Namespace) -> GrugRunConfig:
         model=model,
         data=data,
         resources=ResourceConfig(),
-        optimizer=AdamConfig(learning_rate=args.learning_rate, warmup=0.0),
+        optimizer=optimizer_config(args, batch_size=batch_size, seq_len=model.max_seq_len, hidden_dim=model.hidden_dim),
         trainer=build_grug_trainer(args, trainer, save_checkpoints=False),
         # Random tokens have no bytes to count, so no bits per byte.
         eval=eval_config(args, batch_size, compute_bpb=False),

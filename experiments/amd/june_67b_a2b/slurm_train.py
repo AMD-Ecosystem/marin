@@ -25,6 +25,10 @@ Optimizer (``--optimizer``):
 - ``adamw``: Levanter's AdamW (the benchmark's optimizer, so its step time is the measured one) with an explicit
   ``--learning-rate``, 1% warmup and linear decay to 10%.
 
+MuonH's dense Newton-Schulz runs on every GPU by default; ``--muonh-dense-ns packed`` spreads it over the GPUs
+(``--muonh-dense-ns-scope``: within each node or over all of them) and, unless ``--no-muonh-dense-zero``, shards the
+dense momentum over them too (``GrugMoeMuonHConfig.dense_orthogonalization``, ``packed_newton_schulz``).
+
 Example, two 8-GPU nodes, one srun process per node, 1B tokens::
 
     srun --nodes 2 --ntasks-per-node 1 python experiments/amd/june_67b_a2b/slurm_train.py \\
@@ -148,6 +152,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Final LR / peak (default: {JUNE_MIN_LR_RATIO} for muonh, {ADAMW_MIN_LR_RATIO} for adamw).",
     )
     run.add_argument("--z-loss-weight", type=float, default=JUNE_Z_LOSS_WEIGHT, help="Logit z-loss weight.")
+    add_muonh_arguments(run)
     ckpt = parser.add_argument_group("checkpoints")
     ckpt.add_argument(
         "--checkpoint-dir",
@@ -170,6 +175,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     logs.add_argument("--wandb-project", help="Also log to this W&B project (WANDB_MODE and WANDB_API_KEY apply).")
     logs.add_argument("--wandb-entity", help="W&B entity (default: the API key's).")
     return parser.parse_args(argv)
+
+
+def add_muonh_arguments(group) -> None:
+    """MuonH's dense Newton-Schulz layout (``GrugMoeMuonHConfig.dense_*``), shared with the synthetic benchmark."""
+    group.add_argument(
+        "--muonh-dense-ns",
+        choices=("replicated", "packed"),
+        default="replicated",
+        help="MuonH: run the dense Newton-Schulz on every GPU, or pack it by shape and spread it over the GPUs.",
+    )
+    group.add_argument(
+        "--muonh-dense-ns-scope",
+        choices=("intra_node", "all"),
+        default="intra_node",
+        help="With --muonh-dense-ns packed: spread within each node, or over every node too.",
+    )
+    group.add_argument(
+        "--muonh-dense-zero",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="With --muonh-dense-ns packed: also shard the dense momentum over the spreading GPUs (ZeRO-dense).",
+    )
 
 
 def budget_steps(train_tokens: int, batch_size: int, seq_len: int) -> int:
@@ -279,7 +306,14 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
             )
         if args.min_lr_ratio is not None:
             config = dataclasses.replace(config, min_lr_ratio=args.min_lr_ratio)
-        return config
+        return dataclasses.replace(
+            config,
+            dense_orthogonalization=args.muonh_dense_ns,
+            dense_ns_scope=args.muonh_dense_ns_scope,
+            dense_zero=args.muonh_dense_zero,
+        )
+    if args.muonh_dense_ns != "replicated":
+        raise ValueError("--muonh-dense-ns is a MuonH option; --optimizer adamw has no Newton-Schulz")
     if args.learning_rate is None:
         raise ValueError("--optimizer adamw needs --learning-rate")
     return AdamConfig(

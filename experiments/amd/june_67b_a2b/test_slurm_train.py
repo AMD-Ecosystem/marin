@@ -14,6 +14,7 @@ import pytest
 from haliax.partitioning import set_mesh
 from jax.sharding import PartitionSpec as P
 from levanter.grug.sharding import compact_grug_mesh
+from levanter.optim.config import AdamConfig
 from levanter.schedule import BatchSchedule
 from levanter.store.cache import SerialCacheWriter
 from levanter.testing.devices import use_test_devices
@@ -23,6 +24,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
 from experiments.amd.june_67b_a2b import model, slurm_train, synthetic_benchmark
+from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
 from experiments.june_tpu_67b_a2b.moe.train import GrugEvalConfig, build_train_dataset, build_train_loader
 
 SEQ_LEN = 4096
@@ -145,6 +147,42 @@ def test_w13_compute_layout_trains_with_muonh_but_not_on_a_model_axis(tmp_path, 
         slurm_train.build_run_config(slurm_train.parse_args(argv))
     monkeypatch.setenv(model.W13_PARAM_ENV, "0")
     assert slurm_train.build_run_config(slurm_train.parse_args(argv)).trainer.model_axis_size == 2
+
+
+def test_muonh_dense_newton_schulz_options(tmp_path):
+    argv = train_argv(tmp_path, 8 * 4096, *SMALL_STEP, "--train-tokens", str(4 * 4096), "--optimizer", "muonh")
+    default = slurm_train.build_run_config(slurm_train.parse_args(argv)).optimizer
+    assert (default.dense_orthogonalization, default.dense_ns_scope, default.dense_zero) == (
+        "replicated",
+        "intra_node",
+        True,
+    )
+    packed = slurm_train.parse_args([*argv, "--muonh-dense-ns", "packed", "--muonh-dense-ns-scope", "all"])
+    packed = slurm_train.build_run_config(packed).optimizer
+    # Only the dense Newton-Schulz layout changes.
+    assert packed == dataclasses.replace(default, dense_orthogonalization="packed", dense_ns_scope="all")
+    unsharded = slurm_train.parse_args([*argv, "--muonh-dense-ns", "packed", "--no-muonh-dense-zero"])
+    assert slurm_train.build_run_config(unsharded).optimizer.dense_zero is False
+    adamw = [*argv[:-1], "adamw", "--learning-rate", "3e-4", "--muonh-dense-ns", "packed"]
+    with pytest.raises(ValueError, match="MuonH option"):
+        slurm_train.build_run_config(slurm_train.parse_args(adamw))
+
+
+def test_benchmark_times_the_run_optimizer(tmp_path):
+    # The benchmark's MuonH is the training run's for a budget of the benchmark's steps, with no warmup; its default
+    # stays flat Adam at 3e-4.
+    benchmark_argv = [*BEST7_ARGV, "--steps", "3", "--run-id", "bench"]
+    adam = synthetic_benchmark.build_run_config(synthetic_benchmark.parse_args(benchmark_argv)).optimizer
+    assert adam == AdamConfig(learning_rate=3e-4, warmup=0.0)
+    muonh_argv = [*benchmark_argv, "--optimizer", "muonh", "--muonh-dense-ns", "packed"]
+    muonh = synthetic_benchmark.build_run_config(synthetic_benchmark.parse_args(muonh_argv)).optimizer
+    step_tokens = BATCH * SEQ_LEN
+    train_argv_ = train_argv(tmp_path, 3 * step_tokens + 10_000, "--train-tokens", str(3 * step_tokens))
+    train_args = slurm_train.parse_args(
+        [*train_argv_, "--optimizer", "muonh", "--warmup", "0", "--muonh-dense-ns", "packed"]
+    )
+    assert muonh == slurm_train.build_run_config(train_args).optimizer
+    assert isinstance(muonh, GrugMoeMuonHConfig) and muonh.dense_orthogonalization == "packed"
 
 
 def test_budget_beyond_the_cache_is_refused(tmp_path):
