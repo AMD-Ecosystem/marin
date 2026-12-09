@@ -687,6 +687,31 @@ def test_w13_compute_layout_leaves_the_parameter_tree_split():
     assert compute.w_gate_up.shape == (*want.w_gate.shape[:-1], 2 * want.w_gate.shape[-1])
 
 
+def test_w13_gradient_split_reads_the_up_half_through_a_barrier():
+    """Guard for the XLA:GPU W13 momentum copy (``model._split_gate_up``): the up half of the fused gradient is sliced
+    from an ``optimization_barrier`` of it and the gate half from the gradient itself. Without the barrier XLA:GPU
+    joins both halves' MuonH momentum updates and Nesterov norms into one multi-output reduction fusion and copies the
+    w_up momentum buffer in front of it every step. XLA:CPU forms no such fusion (its compiled step has no copy either
+    way), so this checks the traced split; the compiled program is checked by the GPU compile gate."""
+    with use_test_devices(4), _w13(True), jax.set_mesh(_accumulation_mesh()):
+        state = jax.eval_shape(
+            lambda k: train.initial_state(
+                ACCUMULATION_CONFIG, optimizer=_adamw_clip(), mp=MIXED_POLICY, key=k, ema_beta=None, zero1=False
+            ),
+            jax.random.key(0),
+        )
+        expert_mlp = state.compute_params.stacked_blocks.stacked.mlp.expert_mlp
+        jaxpr = jax.make_jaxpr(amd.w13_param_layout)(expert_mlp).jaxpr
+    leaves = jax.tree.leaves(expert_mlp)
+    (fused,) = [v for v, leaf in zip(jaxpr.invars, leaves, strict=True) if leaf is expert_mlp.w_gate_up]
+    slices = [e for e in jaxpr.eqns if e.primitive.name == "slice"]
+    barriers = [e for e in jaxpr.eqns if e.primitive.name == "optimization_barrier"]
+    assert len(slices) == 2 and len(barriers) == 1, jaxpr
+    gate, up = sorted(slices, key=lambda e: e.params["start_indices"][-1])
+    assert gate.invars[0] is fused, jaxpr
+    assert barriers[0].invars == [fused] and up.invars[0] is barriers[0].outvars[0], jaxpr
+
+
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize(("save_w13", "restore_w13"), [(True, False), (False, True)])
 def test_w13_checkpoints_resume_with_the_flag_on_or_off(accumulation_runs, tmp_path, save_w13, restore_w13):
