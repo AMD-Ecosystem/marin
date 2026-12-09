@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """June MuonH on the AMD copy's parameter tree: the layer-stacked expert banks get Newton-Schulz per expert, as each
-layer's unstacked bank does, and ZeRO-1's expert sharding changes neither the step nor the optimizer's collectives."""
+layer's unstacked bank does, ZeRO-1's expert sharding changes neither the step nor the optimizer's collectives, and
+the W13 compute layout (``MARIN_W13_PARAM``) leaves the train step bit for bit as it is."""
 
 import subprocess
 import sys
@@ -110,5 +111,36 @@ def test_zero1_step_matches_the_unsharded_step_without_gathers(expert_normalizat
             if isinstance(a, np.ndarray):
                 assert np.allclose(a, b, atol=1e-6, rtol=1e-5), float(np.max(np.abs(a - b)))
         assert "all-gather" not in hlo and "all-to-all" not in hlo
+        """
+    )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    ("expert_normalization", "zero1", "in_kernel", "ema_beta"),
+    [
+        ("all_experts", False, True, 0.9),
+        ("all_experts", True, False, None),
+        ("per_expert", False, False, None),
+        ("per_expert", True, True, 0.9),
+    ],
+)
+def test_w13_compute_layout_steps_like_the_split_one(expert_normalization, zero1, in_kernel, ema_beta):
+    # MARIN_W13_PARAM fuses the expert gate|up weights only in the compute layout: MuonH still gets the split leaves
+    # and orthogonalizes each half on its own, so two train steps (losses, parameters, momentum, EMA) match the split
+    # run bit for bit, with ZeRO-1, the in-kernel expert sums (XLA reference form) and the EMA on or off.
+    _run(
+        f"""
+        from experiments.amd.june_67b_a2b.test_train import assert_w13_matches_split
+
+        def optimizer():
+            return GrugMoeMuonHConfig(
+                learning_rate=0.02,
+                warmup=0.0,
+                rmsnorm_to_adam=True,
+                expert_normalization=ExpertNormalization({expert_normalization!r}),
+            ).build(10)
+
+        assert_w13_matches_split(optimizer, zero1={zero1}, in_kernel={in_kernel}, ema_beta={ema_beta})
         """
     )
