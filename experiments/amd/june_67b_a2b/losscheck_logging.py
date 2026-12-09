@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sys
 
 import jax
 import jax.numpy as jnp
@@ -43,9 +44,9 @@ from levanter.optim.config import AdamConfig, OptimizerConfig
 from levanter.optim.muon import ScaleByMuonState
 
 from experiments.june_tpu_67b_a2b.moe.adamh import ScaleByAdamHState
-from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
 
 LOSSCHECK_LOGGING_ENV = "MARIN_LOSSCHECK_LOGGING"
+_JUNE_OPTIMIZER_MODULE = "experiments.june_tpu_67b_a2b.moe.optimizer"
 PREFIX = "losscheck/"
 GRAD_NORM_KEY = f"{PREFIX}grad_norm"
 CLIP_FIRED_KEY = f"{PREFIX}clip_fired"
@@ -154,7 +155,11 @@ class LosscheckLogging:
 
     @staticmethod
     def from_optimizer_config(config: OptimizerConfig) -> LosscheckLogging:
-        if isinstance(config, GrugMoeMuonHConfig):
+        # Not imported at module level: the June optimizer module registers optimizer names that
+        # experiments.grug.moe.optimizer also registers, and the model and train step import this module. A
+        # GrugMoeMuonHConfig instance means its module is loaded.
+        june_optimizer = sys.modules.get(_JUNE_OPTIMIZER_MODULE)
+        if june_optimizer is not None and isinstance(config, june_optimizer.GrugMoeMuonHConfig):
             return LosscheckLogging(
                 config.beta1, config.beta2, config.epsilon, config.max_grad_norm, clip_per_optimizer_group=True
             )

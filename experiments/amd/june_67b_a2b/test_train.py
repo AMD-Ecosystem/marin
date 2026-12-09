@@ -11,6 +11,8 @@ import dataclasses
 import json
 import os
 import re
+import subprocess
+import sys
 
 import equinox as eqx
 import jax
@@ -37,7 +39,6 @@ from experiments.amd.june_67b_a2b.parallel import mark_batch_reduced
 from experiments.june_tpu_67b_a2b.checkpointing import restore_grug_state_from_checkpoint
 from experiments.june_tpu_67b_a2b.moe.adamh import ScaleByAdamHState
 from experiments.june_tpu_67b_a2b.moe.model import GrugModelConfig
-from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
 
 CONFIG = GrugModelConfig(
     vocab_size=32,
@@ -939,11 +940,31 @@ def test_losscheck_logging_reports_the_step_without_changing_it(monkeypatch, mic
         assert np.all(load <= CONFIG.num_experts)
 
 
+def test_model_and_train_import_without_the_june_optimizer_registration():
+    """Fork overlay: ``losscheck_logging`` recognizes June's MuonH without importing its module, so the model and the
+    train step still import next to ``experiments.grug.moe.optimizer``, which registers the same optimizer names."""
+    code = (
+        "import experiments.grug.moe.optimizer\n"
+        "import experiments.amd.june_67b_a2b.model\n"
+        "import experiments.amd.june_67b_a2b.train\n"
+        "import sys\n"
+        "assert 'experiments.june_tpu_67b_a2b.moe.optimizer' not in sys.modules\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=os.environ | {"JAX_PLATFORMS": "cpu"}
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.timeout(900)
 def test_losscheck_logging_reports_muonh_steps_without_changing_them(monkeypatch):
     """Fork overlay: with June's MuonH, ``MARIN_LOSSCHECK_LOGGING=1`` leaves three steps bit for bit as they are
     without it; it reports each optimizer group's pre-clip gradient norm and clip, the MuonH momentum, and the Adam
     and AdamH moments over the leaves they update."""
+    # Imported here: the June optimizer module registers optimizer names that experiments.grug.moe.optimizer also
+    # registers, so importing it at module level would break test sessions that collect both.
+    from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig  # noqa: PLC0415
+
     config = GrugMoeMuonHConfig(learning_rate=1e-2, adam_lr=1e-2, warmup=0.0, max_grad_norm=0.5)
     with use_test_devices(4):
         want_states, want_losses, _, _ = _losscheck_steps(
