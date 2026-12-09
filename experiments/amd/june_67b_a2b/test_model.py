@@ -4,12 +4,14 @@
 """The AMD copy of the June model against June's own, on four CPU devices (its Pallas kernels in the interpreter)."""
 
 import dataclasses
+import re
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from levanter.grug._moe.common import _CHECKPOINT_SELECTED_EXPERTS
 from levanter.grug.attention import AttentionMask
 from levanter.grug.sharding import compact_grug_mesh
 from levanter.testing.devices import use_test_devices
@@ -263,3 +265,112 @@ def test_router_wgrad_split_reads_the_router_input_through_a_barrier(monkeypatch
     monkeypatch.setenv(amd.ROUTER_WGRAD_SPLIT_ENV, "on")
     with pytest.raises(ValueError):
         amd.router_wgrad_split()
+
+
+def _router_top_ks(params_like, tokens, loss_weight, mask) -> int:
+    """The router's ``top_k`` ops (k + 1 over the experts, in float32) in the lowered gradient program."""
+    params, static = eqx.partition(params_like, eqx.is_array)
+
+    def loss(p):
+        return eqx.combine(p, static).next_token_loss(tokens, loss_weight, mask=mask, return_router_metrics=True)
+
+    text = jax.jit(jax.grad(loss, has_aux=True)).lower(params).as_text()
+    k, experts = CONFIG.num_experts_per_token + 1, CONFIG.num_experts
+    return len(re.findall(rf"chlo\.top_k\(%[\w.]+, k = {k}\) : tensor<\d+x{experts}xf32>", text))
+
+
+@pytest.mark.timeout(300)
+def test_saving_the_selected_experts_is_bitwise(monkeypatch):
+    # Upstream #12475 on the copy: MoEMLP names its selected experts, which the remat policy saves, so the layer scan's
+    # backward reuses the forward's top-k instead of running it again. CPU's recompute picks the same experts, so the
+    # loss, metrics and gradients match the policy without the name bit for bit, with one router top-k fewer.
+    with use_test_devices(4), jax.set_mesh(compact_grug_mesh(expert_axis_size=2)):
+        tokens = jax.random.randint(jax.random.key(1), (BATCH, CONFIG.max_seq_len), 0, CONFIG.vocab_size)
+        loss_weight = jnp.ones(tokens.shape).at[:, -1].set(0)
+        mask = AttentionMask(is_causal=True)
+        model = jax.jit(amd.Transformer.init, static_argnums=0)(CONFIG, key=jax.random.key(0))
+        assert _CHECKPOINT_SELECTED_EXPERTS in amd.remat_save_names()
+        got = _loss_and_grads(model, tokens, loss_weight, mask)
+        top_ks = _router_top_ks(model, tokens, loss_weight, mask)
+        monkeypatch.setattr(
+            amd, "REMAT_SAVE_NAMES", tuple(n for n in amd.REMAT_SAVE_NAMES if n != _CHECKPOINT_SELECTED_EXPERTS)
+        )
+        assert _CHECKPOINT_SELECTED_EXPERTS not in amd.remat_save_names()
+        want = _loss_and_grads(model, tokens, loss_weight, mask)
+        want_top_ks = _router_top_ks(model, tokens, loss_weight, mask)
+
+    # The forward's top-k only; without the name the backward's rerun of the block repeats it.
+    assert (top_ks, want_top_ks) == (1, 2)
+    np.testing.assert_array_equal(got[0], want[0])
+    assert jax.tree.structure(got[1]) == jax.tree.structure(want[1])
+    for g, w in zip(jax.tree.leaves(got[1]), jax.tree.leaves(want[1]), strict=True):
+        np.testing.assert_array_equal(g, w)
+    grad_leaves = jax.tree_util.tree_flatten_with_path(got[2])[0]
+    want_leaves = jax.tree_util.tree_flatten_with_path(want[2])[0]
+    for (path, g), (_, w) in zip(grad_leaves, want_leaves, strict=True):
+        np.testing.assert_array_equal(g, w, err_msg=jax.tree_util.keystr(path))
+
+
+@pytest.mark.parametrize(
+    ("device_count", "expert_axis_size"),
+    [(1, 1), pytest.param(4, 2, marks=pytest.mark.multidevice)],
+    ids=["local", "expert_parallel"],
+)
+def test_remat_backward_keeps_the_forward_expert_choice(device_count, expert_axis_size):
+    """Levanter's test_save_moe_remat_backward_keeps_the_forward_expert_choice (#12475) on the copy's MoEMLP and remat
+    policy: with the selected experts saved, the gradient matches recompute_all's when the recompute rounds
+    differently.
+
+    CPU recomputes the router scores exactly, so a callback adds 1e-6 to the odd experts' router weights in the
+    backward only. Every expert ties with its neighbour, so this flips the top-k choice of each token whose activations
+    sum to a positive value, and a backward that recomputed the choice would combine it with dispatch rows saved under
+    the forward's choice.
+    """
+    cfg = dataclasses.replace(
+        CONFIG,
+        hidden_dim=16,
+        intermediate_dim=8,
+        num_experts=16,
+        num_experts_per_token=3,
+        initializer_std=0.5,
+        capacity_factor=8.0,  # No capacity drops.
+        pooled_transport_capacity_factor=8.0,
+    )
+    batch, seq = 4, 16
+    tolerance = 1e-5
+    with use_test_devices(device_count), jax.set_mesh(compact_grug_mesh(expert_axis_size=expert_axis_size)):
+        x_key, router_key, mlp_key = jax.random.split(jax.random.key(0), 3)
+        x = jax.random.normal(x_key, (batch, seq, cfg.hidden_dim))
+        router = jnp.repeat(jax.random.normal(router_key, (cfg.hidden_dim, cfg.num_experts // 2)), 2, axis=1)
+        mlp = eqx.tree_at(lambda m: m.router, amd.MoEMLP.init(cfg, key=mlp_key), router)
+        valid = jnp.ones((batch, seq), jnp.bool_)
+        no_shift = np.zeros(router.shape, np.float32)
+        backward_shift = [no_shift]
+
+        @jax.custom_jvp
+        def shifted_in_backward(router):
+            return jax.pure_callback(
+                lambda r: np.asarray(r) + backward_shift[0], jax.ShapeDtypeStruct(router.shape, router.dtype), router
+            )
+
+        shifted_in_backward.defjvp(lambda primals, tangents: (shifted_in_backward(*primals), tangents[0]))
+
+        def block(x, mlp):
+            routed, _ = eqx.tree_at(lambda m: m.router, mlp, shifted_in_backward(mlp.router))(x, valid)
+            return routed
+
+        def gradients(policy, shift):
+            backward_shift[0] = no_shift
+            routed, vjp = jax.vjp(jax.jit(jax.checkpoint(block, policy=policy)), x, mlp)
+            # Callbacks run asynchronously; the forward's must finish before the shift applies.
+            jax.block_until_ready((routed, vjp))
+            backward_shift[0] = shift
+            return vjp(jnp.cos(routed))
+
+        odd_experts_up = no_shift.copy()
+        odd_experts_up[:, 1::2] = 1e-6
+        recompute_all = gradients(None, no_shift)
+        saved = gradients(jax.checkpoint_policies.save_only_these_names(*amd.remat_save_names()), odd_experts_up)
+
+    for expected, actual in zip(jax.tree.leaves(recompute_all), jax.tree.leaves(saved), strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=tolerance * float(jnp.max(jnp.abs(expected))))

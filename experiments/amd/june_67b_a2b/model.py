@@ -14,8 +14,8 @@ Same architecture, parameters and checkpoint layout as ``experiments/june_tpu_67
 - the MoE always uses Levanter's ``ring_filtered``, which picks its own kernels for the device;
 - the routing statistics, QB thresholds and capacity drops stay per batch shard in each layer and are reduced once
   after the layer scan; only the router z-loss is computed, and only when ``router_z_loss_coef`` is not 0;
-- one remat policy saves the MoE dispatch and routing tensors, the attention residuals, GatedNorm's down projection
-  and the head-gate logits;
+- one remat policy saves the MoE's expert choice, dispatch and routing tensors, the attention residuals, GatedNorm's
+  down projection and the head-gate logits;
 - the blocks always run in one array-stacked ``lax.scan`` whose checkpoint has ``prevent_cse=False``;
 - the small replicated block weights' gradients are reduced once after the layer scan, and the scan routes the
   trainer's microbatch reductions and ZeRO-1 gathers (``parallel.LayerRouting``);
@@ -48,7 +48,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 from jax.sharding import get_abstract_mesh, reshard
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
-from levanter.grug._moe.common import MoeDispatchCounts, order_after
+from levanter.grug._moe.common import _CHECKPOINT_SELECTED_EXPERTS, MoeDispatchCounts, order_after
 from levanter.grug._moe.grad_accum import ExpertGradAccumulator
 from levanter.grug._moe.routing_top_k import routing_top_k
 from levanter.grug.attention import AttentionMask, attention, token_validity_from_attention_mask
@@ -511,7 +511,9 @@ class MoEMLP(eqx.Module):
             # One expert past the top k: its logit is the QB threshold's offset.
             topk_logits, selected_experts = routing_top_k(biased_logits, k + 1, mesh=mesh, batch_axes=_BATCH_AXES)
             qb_alpha = topk_logits[:, -1:]
-            selected_experts = selected_experts[:, :-1]
+            # Saved for remat (upstream #12475, as in QBRoutedMoE; MOE_REMAT_SAVE_NAMES has the name): the backward
+            # reuses the forward's choice instead of repeating the top-k, which a near-tie could flip.
+            selected_experts = checkpoint_name(selected_experts[:, :-1], _CHECKPOINT_SELECTED_EXPERTS)
             combine_weights = jax.nn.sigmoid(jnp.take_along_axis(router_logits, selected_experts, axis=-1))
             # Keep sigmoid rounding consistent when AD fuses expert-weight renormalization.
             combine_weights = jax.lax.optimization_barrier(combine_weights)
