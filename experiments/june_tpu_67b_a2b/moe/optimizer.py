@@ -115,14 +115,17 @@ def scale_with_grug_muonh(
     dense_orthogonalization: DenseOrthogonalization = "replicated",
     dense_ns_scope: PackedScope = "intra_node",
     dense_zero: bool = True,
+    dense_owner_tail: bool = False,
 ) -> optax.GradientTransformation:
     """MuonH transform for raw Grug arrays with matrix-shaped trailing dims.
 
     ``dense_orthogonalization="packed"`` spreads the 2-D and 3-D leaves' Newton-Schulz over the mesh
     (``packed_newton_schulz``) over ``dense_ns_scope``'s axes; with ``dense_zero`` their momentum is also stored and
-    updated sharded over those axes (ZeRO-dense). The shape scale and hyperball run replicated on the gathered leaves,
-    as on the replicated path. Other leaves, and meshes the packed layout does not cover, take the replicated path.
-    The state is ``ScaleByMuonState`` either way, so checkpoints restore across the two."""
+    updated sharded over those axes (ZeRO-dense). By default the shape scale and hyperball then run replicated on the
+    gathered leaves, as on the replicated path (bitwise; ZeRO-dense saves only the momentum's memory and arithmetic).
+    ``dense_owner_tail`` runs them on each matrix's owner instead and gathers the f32 delta (within a few ulps of the
+    parameter, not bitwise; ``packed_newton_schulz``). Other leaves, and meshes the packed layout does not cover, take
+    the replicated path. The state is ``ScaleByMuonState`` either way, so checkpoints restore across the two."""
     if dense_orthogonalization not in ("replicated", "packed"):
         raise ValueError(f"Unknown dense_orthogonalization={dense_orthogonalization!r}")
     muon_transform = _grug_scale_with_muon(
@@ -193,11 +196,24 @@ def scale_with_grug_muonh(
             out_momentum[i] = buf
             directions.append(momentum * buf + g if nesterov else buf)
 
+        packed_params = [p_leaves[i] for i in packed]
+        if dense_owner_tail:
+            deltas = packed_directions(
+                plan,
+                directions,
+                steps=steps,
+                eps=muon_eps,
+                coefficient_type=coefficient_type,
+                owner_tail=(packed_params, learning_rate),
+            )
+            for i, update in zip(packed, deltas, strict=True):
+                out_updates[i] = update
+            return treedef.unflatten(out_updates), ScaleByMuonState(momentum_buffer=treedef.unflatten(out_momentum))
+
         gathered = packed_directions(plan, directions, steps=steps, eps=muon_eps, coefficient_type=coefficient_type)
         # grugmuon.py's cast back to the direction's dtype and shape scale, then June's hyperball on the whole
         # replicated leaves, exactly as the replicated path runs them.
         muon_updates = [u.astype(directions[j].dtype) * shape_scale(u.shape[-2:]) for j, u in enumerate(gathered)]
-        packed_params = [p_leaves[i] for i in packed]
         hyperball = _scale_invariant_hyperball_updates(packed_params, muon_updates, learning_rate)
         for i, update in zip(packed, hyperball, strict=True):
             out_updates[i] = update
@@ -353,6 +369,11 @@ class GrugMoeMuonHConfig(OptimizerConfig):
     dense_zero: bool = True
     """With ``packed``: also store and update the dense momentum sharded over the spread devices (ZeRO-dense). Only
     the shardings change; checkpoints restore across ``replicated`` and ``packed``."""
+    dense_owner_tail: bool = False
+    """With ``packed``: run the shape scale and hyperball on each matrix's owner and gather the f32 parameter delta
+    (each device updates only its own matrices; a 32-bit gather) instead of running them replicated on the gathered
+    bf16 directions. Not bitwise against ``replicated`` (the hyperball norms reduce in another order: a few ulps of the
+    parameter). Off by default; for the GPU A/B."""
 
     def build(self, num_train_steps):
         n = self.schedule_num_train_steps_override or num_train_steps
@@ -377,6 +398,7 @@ class GrugMoeMuonHConfig(OptimizerConfig):
                     dense_orthogonalization=self.dense_orthogonalization,
                     dense_ns_scope=self.dense_ns_scope,
                     dense_zero=self.dense_zero,
+                    dense_owner_tail=self.dense_owner_tail,
                 )
                 # Levanter's generic Newton-Schulz passes 4-D directions through unorthogonalised.
                 hero = scale_with_hero_muonh(**common, use_syrk=False, expert_normalization=self.expert_normalization)

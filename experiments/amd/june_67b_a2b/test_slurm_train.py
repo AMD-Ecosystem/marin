@@ -163,6 +163,9 @@ def test_muonh_dense_newton_schulz_options(tmp_path):
     assert packed == dataclasses.replace(default, dense_orthogonalization="packed", dense_ns_scope="all")
     unsharded = slurm_train.parse_args([*argv, "--muonh-dense-ns", "packed", "--no-muonh-dense-zero"])
     assert slurm_train.build_run_config(unsharded).optimizer.dense_zero is False
+    assert default.dense_owner_tail is False
+    owner = slurm_train.parse_args([*argv, "--muonh-dense-ns", "packed", "--muonh-dense-owner-tail"])
+    assert slurm_train.build_run_config(owner).optimizer.dense_owner_tail is True
     adamw = [*argv[:-1], "adamw", "--learning-rate", "3e-4", "--muonh-dense-ns", "packed"]
     with pytest.raises(ValueError, match="MuonH option"):
         slurm_train.build_run_config(slurm_train.parse_args(adamw))

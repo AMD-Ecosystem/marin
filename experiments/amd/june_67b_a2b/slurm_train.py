@@ -28,6 +28,8 @@ Optimizer (``--optimizer``):
 MuonH's dense Newton-Schulz runs on every GPU by default; ``--muonh-dense-ns packed`` spreads it over the GPUs
 (``--muonh-dense-ns-scope``: within each node or over all of them) and, unless ``--no-muonh-dense-zero``, shards the
 dense momentum over them too (``GrugMoeMuonHConfig.dense_orthogonalization``, ``packed_newton_schulz``).
+``--muonh-dense-owner-tail`` also moves the shape scale and hyperball onto each matrix's owner (f32 gather, not
+bitwise).
 
 Example, two 8-GPU nodes, one srun process per node, 1B tokens::
 
@@ -197,6 +199,13 @@ def add_muonh_arguments(group) -> None:
         default=True,
         help="With --muonh-dense-ns packed: also shard the dense momentum over the spreading GPUs (ZeRO-dense).",
     )
+    group.add_argument(
+        "--muonh-dense-owner-tail",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="With --muonh-dense-ns packed: run the shape scale and hyperball on each matrix's owner and gather the "
+        "f32 update (not bitwise against replicated) instead of running them on every GPU.",
+    )
 
 
 def budget_steps(train_tokens: int, batch_size: int, seq_len: int) -> int:
@@ -311,6 +320,7 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
             dense_orthogonalization=args.muonh_dense_ns,
             dense_ns_scope=args.muonh_dense_ns_scope,
             dense_zero=args.muonh_dense_zero,
+            dense_owner_tail=args.muonh_dense_owner_tail,
         )
     if args.muonh_dense_ns != "replicated":
         raise ValueError("--muonh-dense-ns is a MuonH option; --optimizer adamw has no Newton-Schulz")
