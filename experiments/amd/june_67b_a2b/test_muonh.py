@@ -249,20 +249,39 @@ _PACKED_PRELUDE = textwrap.dedent(
             assert distance <= bound, (what, jax.tree_util.keystr(path), distance)
 
 
-    def assert_ulps(a, b, params, what, ulps=4, every_leaf=False):
+    def assert_ulps(a, b, params, what, ulps=4, owner_tail=False):
         # The hyperball's norms may reduce in another order (see packed_newton_schulz: the replicated path reads a
         # tall leaf's update through Newton-Schulz's transpose), which its cancelling ``new / |new| * |param| - param``
-        # turns into a few ulps of the parameter: bound the update by that, and require the other leaves bitwise
-        # (unless ``every_leaf``: the owner-side hyperball reorders every leaf's norms).
+        # turns into a few ulps of the parameter: bound a tall stack's update by that, and require the other leaves
+        # bitwise. The owner-side hyperball (``owner_tail``) reduces over the owner's slot stack: on CPU the square
+        # stacks and the 2-D leaves stay bitwise and the other stacks, tall or wide, get the ulp bound.
         for (path, x), y, p in zip(jax.tree_util.tree_leaves_with_path(a), jax.tree.leaves(b), jax.tree.leaves(params)):
-            tall_stack = x.ndim == 3 and x.shape[1] > x.shape[2]
-            bound = ulps * np.spacing(np.float32(np.max(np.abs(p)))) if tall_stack or every_leaf else 0.0
-            assert np.max(np.abs(x - y)) <= bound, (what, jax.tree_util.keystr(path), float(np.max(np.abs(x - y))))
+            if owner_tail:
+                reordered = x.ndim == 3 and x.shape[1] != x.shape[2]
+            else:
+                reordered = x.ndim == 3 and x.shape[1] > x.shape[2]
+            bound = ulps * np.spacing(np.float32(np.max(np.abs(p), initial=0.0))) if reordered else 0.0
+            assert np.max(np.abs(x - y), initial=0.0) <= bound, (
+                what, jax.tree_util.keystr(path), float(np.max(np.abs(x - y), initial=0.0)), float(bound)
+            )
 
 
     def assert_no_conditional(hlo):
         # A device-dependent ``switch`` compiles to a runtime ``conditional``, which syncs the host on GPU.
         assert "conditional(" not in hlo, [l for l in hlo.splitlines() if "conditional(" in l][:3]
+
+
+    def assert_gathers_split_per_leaf(hlo, largest_leaf):
+        # Every instruction reading a gathered buffer outputs at most one leaf: no group-wide copy of the gathered
+        # update (a concatenation of a group that every leaf of it reads, which XLA writes out as a buffer).
+        gathered = set(re.findall(r"^\\s*(%[\\w.-]+) = .*? all-gather(?:-done)?\\(", hlo, flags=re.M))
+        assert gathered, "no all-gather"
+        for line in hlo.splitlines():
+            m = re.match(r"\\s*(%[\\w.-]+) = (.*?) [\\w-]+\\((.*?)\\)", line)
+            if not m or m.group(1) in gathered or not gathered & set(re.findall(r"%[\\w.-]+", m.group(3))):
+                continue
+            for dims in re.findall(r"\\w+\\[([\\d,]*)\\]", m.group(2)):
+                assert int(np.prod([int(d) for d in dims.split(",") if d])) <= largest_leaf, line.strip()[:200]
 
 
     def collectives(hlo):
@@ -447,6 +466,7 @@ def test_packed_muonh_steps_match_the_replicated_steps(replicas, scope, zero, la
         assert momentum_specs["experts"] is None
 
         assert_no_conditional(hlo)
+        assert_gathers_split_per_leaf(hlo, layers * D * D)
         # Only 16-bit collectives: no f32 gather.
         found = collectives(hlo)
         assert not collectives(reference_hlo), collectives(reference_hlo)
@@ -473,8 +493,9 @@ def test_packed_muonh_steps_match_the_replicated_steps(replicas, scope, zero, la
 def test_packed_owner_tail_runs_the_hyperball_on_the_owner(scope, zero):
     # ``dense_owner_tail``: each owner applies the shape scale and hyperball to its own matrices and the f32 delta is
     # gathered (32-bit), so no device runs the tail over every dense parameter. The momentum stays bitwise the
-    # replicated path's; the updates are within a few ulps of the parameter (the hyperball norms reduce over the
-    # owner's slot stack), and within the reference's own sensitivity on normal draws.
+    # replicated path's; the updates are bitwise on the square stacks and 2-D leaves and within a few ulps of the
+    # parameter on the other stacks (the hyperball norms reduce over the owner's slot stack), and within the
+    # reference's own sensitivity on normal draws.
     _run_on(
         16,
         f"""
@@ -494,13 +515,14 @@ def test_packed_owner_tail_runs_the_hyperball_on_the_owner(scope, zero):
             for (ref_updates, ref_momentum), (updates, momentum_buffer) in zip(reference, owner, strict=True):
                 assert_bitwise(momentum_buffer, ref_momentum, "momentum")
                 if small_integers:
-                    assert_ulps(updates, ref_updates, params, "update", every_leaf=True)
+                    assert_ulps(updates, ref_updates, params, "update", owner_tail=True)
                 else:
                     assert_close(updates, ref_updates, "update")
             # The zeroed matrix stays a zero update (as on the replicated path).
             assert np.all(owner[0][0]["q"][1] == reference[0][0]["q"][1])
 
         assert_no_conditional(hlo)
+        assert_gathers_split_per_leaf(hlo, layers * D * D)
         found = collectives(hlo)
         # The gathers carry the f32 delta (32 bits); ZeRO-dense's all-to-alls still carry the bf16 direction.
         gathers = [c for c in found if c[0] == "all-gather"]
@@ -547,7 +569,7 @@ def test_june_muonh_step_with_packed_dense_newton_schulz(scope):
     # Three steps of June's MuonH (GrugMoeMuonHConfig) on the AMD copy's tree with ZeRO-1: the 4-D expert banks
     # (hero path), every optimizer state and every update (normal draws) are bitwise those of the replicated dense
     # path, and the dense momentum is sharded over the spread devices. With ``dense_owner_tail`` the first step's
-    # optimizer state is bitwise and every update is within 1e-5.
+    # optimizer state is bitwise and the updates are bitwise but on the non-square dense stacks (``assert_ulps``).
     _run_on(
         4,
         f"""
@@ -577,8 +599,9 @@ def test_june_muonh_step_with_packed_dense_newton_schulz(scope):
                     grads = jax.tree.map(
                         lambda p: jax.random.normal(jax.random.key(i), p.shape, p.dtype, out_sharding=p.sharding), params
                     )
+                    out_params = host(params)
                     updates, state = step(grads, state, params)
-                    out.append((host(updates), host(state)))
+                    out.append((host(updates), host(state), out_params))
                     params = optax.apply_updates(params, updates)
                 specs = [x.sharding.spec for x in jax.tree.leaves(state)]
             return out, mask, specs
@@ -587,7 +610,7 @@ def test_june_muonh_step_with_packed_dense_newton_schulz(scope):
         reference, mask, reference_specs = run("replicated")
         packed, _, packed_specs = run("packed")
         assert any(m == "muonh" for m in jax.tree.leaves(mask))
-        for (ref_updates, ref_state), (updates, state) in zip(reference, packed, strict=True):
+        for (ref_updates, ref_state, _), (updates, state, _) in zip(reference, packed, strict=True):
             assert_bitwise(state, ref_state, "optimizer state")
             assert_bitwise(updates, ref_updates, "update")
         axes = ("replica_dcn", "expert") if {scope!r} == "all" else ("expert",)
@@ -595,13 +618,14 @@ def test_june_muonh_step_with_packed_dense_newton_schulz(scope):
         assert changed and all(any(e in (axes, axes[0]) for e in b) for _, b in changed), changed
 
         # The owner-side tail: the first step's state is bitwise (same momentum); the hyperball norms reduce over the
-        # owner's slots, so the updates (and then the parameters) differ by ulps: bound them by 1e-5 absolute.
+        # owner's slots, so the non-square stacks' updates differ by a few ulps of their parameter (``assert_ulps``),
+        # against the parameters each step was applied to. The later steps start from parameters that already
+        # differ by those ulps, so the bound is twice the synthetic test's.
         owner, _, owner_specs = run("packed", owner_tail=True)
         assert owner_specs == packed_specs
         assert_bitwise(owner[0][1], reference[0][1], "optimizer state")
-        for (ref_updates, _), (updates, _) in zip(reference, owner, strict=True):
-            for (path, x), y in zip(jax.tree_util.tree_leaves_with_path(updates), jax.tree.leaves(ref_updates)):
-                assert np.max(np.abs(x - y), initial=0.0) <= 1e-5, (jax.tree_util.keystr(path), np.max(np.abs(x - y)))
+        for (ref_updates, _, _), (updates, _, params) in zip(reference, owner, strict=True):
+            assert_ulps(updates, ref_updates, params, "owner-tail update", ulps=8, owner_tail=True)
         """,
     )
 

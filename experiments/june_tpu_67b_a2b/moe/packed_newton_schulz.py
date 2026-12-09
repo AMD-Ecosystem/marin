@@ -15,7 +15,10 @@ at least a quarter of the largest group's Newton-Schulz FLOPs (the 2560x2560 one
 ``floor(n / S) * S`` matrices go ``floor(n / S)`` to each of the S spread devices, and the remainder goes over the
 node-local axes only, padded to a multiple of their size (each node computes the remainder). The other groups (k/v,
 GatedNorm) go over the node-local axes only. So no pad slot crosses a node and the cross-node gather carries only real
-matrices. Under ``intra_node`` every axis is node-local and both parts share one gather.
+matrices. Under ``intra_node`` every axis is node-local and both parts share one gather. Groups key on the matrix
+shape as stored: a tall matrix does not join its transpose's group (so June's GatedNorm down and up projections form
+two groups), because orthogonalizing the transpose normalizes it in another reduction order and its update would then
+leave the replicated path's bits (about 4e-3 relative on the k/v stacks on CPU).
 
 Gathering the owner's inputs. With ``zero=True`` (ZeRO-dense) the momentum of each packed leaf is stored sharded over
 the spread axes along the matrix's long dimension (logical shape unchanged, so checkpoints restore across the two
@@ -23,6 +26,8 @@ layouts), the momentum and Nesterov arithmetic run on that slab, and one bf16 (1
 matrices. With ``zero=False`` the momentum stays replicated and each owner picks its matrices out of the replicated
 directions with a per-device slot table (clamped ``dynamic_index_in_dim`` per leaf, chosen with ``lax.select_n``, so
 no runtime ``conditional`` and no host sync): no replicated concatenation of the group is built in either case.
+Each leaf's result is sliced straight out of the gathered buffers (``_unpack``), so no group-wide copy of the gathered
+result is built either.
 
 Hyperball. By default only the bf16 Newton-Schulz output travels. Every device then runs the shape scale and June's
 scale-invariant hyperball step (``optimizer._scale_invariant_hyperball_updates``) on the whole gathered leaves, as the
@@ -42,7 +47,8 @@ reference's own result then depends on how its program fuses, by up to a few per
 about 1e-5 on the others. The hyperball's norms likewise reduce in an order XLA picks from the layout and fusion of
 their producer (the replicated path reads a tall matrix's update through Newton-Schulz's final transpose), which can
 move a tall 3-D leaf's update by an ulp or two of its parameter; on the June test tree every update is bitwise.
-``owner_tail`` reorders those norms for every leaf, so its updates are within a few ulps of the parameter.
+``owner_tail`` reduces those norms over the owner's slot stack instead: on CPU the square stacks and the 2-D leaves
+stay bitwise and the other stacks' updates are within a few ulps of their parameter.
 """
 
 import dataclasses
@@ -444,13 +450,18 @@ def _received_slots(layout: PackedLayout, g: GroupLayout, slabs: Sequence[jax.Ar
 
 
 def _unpack(layout: PackedLayout, main, rest, shapes, dtype) -> list[jax.Array]:
-    """Split the gathered buffers back into each packed leaf's ``dtype`` result (direction or delta)."""
+    """Split the gathered buffers back into each packed leaf's ``dtype`` result (direction or delta).
+
+    Each leaf is sliced straight out of the gathered buffers. A group-wide concatenation would be read by every leaf
+    of the group, so XLA would write it out as one more copy of the whole gathered update; only a leaf whose matrices
+    straddle the group's main and rest parts concatenates, its own two pieces."""
     main_name = "rest" if layout.axes == layout.local_axes else "main"
     buffers = {"main": main, "rest": rest}
     offsets = {"main": 0, "rest": 0}
 
     def take(name, k, shape):
-        # [devices, len] -> the next k slots of ``shape`` from every device, in device order.
+        # [devices, len] -> the group's matrices in this part: the next k slots of ``shape`` from every device, in
+        # device order (matrix i is device i // k's slot i % k, as in ``slot_table``).
         off, size = offsets[name], k * math.prod(shape)
         offsets[name] = off + size
         rows = buffers[name][:, off : off + size]
@@ -458,12 +469,23 @@ def _unpack(layout: PackedLayout, main, rest, shapes, dtype) -> list[jax.Array]:
 
     out: list[Any] = [None] * len(shapes)
     for g in layout.groups:
-        u_parts = [take(name, k, g.shape) for name, k in ((main_name, g.k_main), ("rest", g.k_rest)) if k]
-        u_all = jax.lax.bitcast_convert_type(jnp.concatenate(u_parts)[: g.n], dtype)
+        # (index of the part's first matrix in the group, the part's matrices)
+        parts = []
+        if g.k_main:
+            parts.append((0, take(main_name, g.k_main, g.shape)))
+        if g.k_rest:
+            parts.append((g.k_main * layout.size, take("rest", g.k_rest, g.shape)))
         start = 0
         for leaf, count in zip(g.leaves, g.counts, strict=True):
-            u = u_all[start : start + count]
-            start += count
+            stop = start + count
+            pieces = []
+            for first, part in parts:
+                lo, hi = max(start, first), min(stop, first + part.shape[0])
+                if lo < hi:
+                    pieces.append(part[lo - first : hi - first])
+            start = stop
+            pieces = [jax.lax.bitcast_convert_type(x, dtype) for x in pieces]
+            u = pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces)
             out[leaf] = u[0] if len(shapes[leaf]) == 2 else u
     return out
 
