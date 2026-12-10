@@ -30,6 +30,8 @@ MuonH's dense Newton-Schulz runs on every GPU by default; ``--muonh-dense-ns pac
 dense momentum over them too (``GrugMoeMuonHConfig.dense_orthogonalization``, ``packed_newton_schulz``).
 ``--muonh-dense-owner-tail`` also moves the shape scale and hyperball onto each matrix's owner (f32 gather, not
 bitwise).
+``--muonh-expert-ns-fold-linear`` computes the expert Newton-Schulz update ``a*X + B@X`` as ``(B + a*I)@X`` (no f32
+pass over ``X`` per iteration; not bitwise, off by default).
 
 Example, two 8-GPU nodes, one srun process per node, 1B tokens::
 
@@ -180,7 +182,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def add_muonh_arguments(group) -> None:
-    """MuonH's dense Newton-Schulz layout (``GrugMoeMuonHConfig.dense_*``), shared with the synthetic benchmark."""
+    """MuonH's Newton-Schulz options (``GrugMoeMuonHConfig.dense_*``, ``expert_ns_fold_linear``), shared with the
+    synthetic benchmark."""
     group.add_argument(
         "--muonh-dense-ns",
         choices=("replicated", "packed"),
@@ -206,6 +209,13 @@ def add_muonh_arguments(group) -> None:
         help="With --muonh-dense-ns packed: run the shape scale and hyperball on each matrix's owner and gather the "
         "f32 update (not bitwise against replicated) instead of running them on every GPU.",
     )
+    group.add_argument(
+        "--muonh-expert-ns-fold-linear",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="MuonH: compute the expert Newton-Schulz update a*X + B@X as (B + a*I)@X, keeping X in bf16 between the "
+        "products (fewer elementwise passes; rounds differently, not bitwise against the default).",
+    )
 
 
 def check_muonh_arguments(args: argparse.Namespace) -> None:
@@ -214,6 +224,8 @@ def check_muonh_arguments(args: argparse.Namespace) -> None:
         raise ValueError("--muonh-dense-ns is a MuonH option; --optimizer adamw has no Newton-Schulz")
     if args.muonh_dense_ns != "packed" and (args.muonh_dense_owner_tail or not args.muonh_dense_zero):
         raise ValueError("--muonh-dense-owner-tail and --no-muonh-dense-zero need --muonh-dense-ns packed")
+    if args.optimizer != "muonh" and args.muonh_expert_ns_fold_linear:
+        raise ValueError("--muonh-expert-ns-fold-linear is a MuonH option; --optimizer adamw has no Newton-Schulz")
 
 
 def budget_steps(train_tokens: int, batch_size: int, seq_len: int) -> int:
@@ -330,6 +342,7 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
             dense_ns_scope=args.muonh_dense_ns_scope,
             dense_zero=args.muonh_dense_zero,
             dense_owner_tail=args.muonh_dense_owner_tail,
+            expert_ns_fold_linear=args.muonh_expert_ns_fold_linear,
         )
     if args.learning_rate is None:
         raise ValueError("--optimizer adamw needs --learning-rate")

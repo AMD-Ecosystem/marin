@@ -166,9 +166,15 @@ def test_muonh_dense_newton_schulz_options(tmp_path):
     assert default.dense_owner_tail is False
     owner = slurm_train.parse_args([*argv, "--muonh-dense-ns", "packed", "--muonh-dense-owner-tail"])
     assert slurm_train.build_run_config(owner).optimizer.dense_owner_tail is True
+    assert default.expert_ns_fold_linear is False
+    fold = slurm_train.parse_args([*argv, "--muonh-expert-ns-fold-linear"])
+    assert slurm_train.build_run_config(fold).optimizer == dataclasses.replace(default, expert_ns_fold_linear=True)
     adamw = [*argv[:-1], "adamw", "--learning-rate", "3e-4", "--muonh-dense-ns", "packed"]
     with pytest.raises(ValueError, match="MuonH option"):
         slurm_train.build_run_config(slurm_train.parse_args(adamw))
+    fold_adamw = [*argv[:-1], "adamw", "--learning-rate", "3e-4", "--muonh-expert-ns-fold-linear"]
+    with pytest.raises(ValueError, match="MuonH option"):
+        slurm_train.build_run_config(slurm_train.parse_args(fold_adamw))
     # The packed-only options are refused where nothing would read them (replicated MuonH, or AdamW).
     adamw = [*argv[:-1], "adamw", "--learning-rate", "3e-4"]
     for base in (argv, adamw):

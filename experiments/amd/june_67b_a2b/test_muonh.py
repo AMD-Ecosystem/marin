@@ -9,9 +9,14 @@ import subprocess
 import sys
 import textwrap
 
+import jax
+import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 import pytest
+from levanter.optim.util import NEWTON_SCHULZ_COEFFICIENTS
 
+from experiments.grug.moe_hero_ep.grugmuon_hero import _zeropower_via_newtonschulz_local
 from experiments.june_tpu_67b_a2b.moe.packed_newton_schulz import plan_layout, spread_axes
 
 # experiments.grug.moe.optimizer registers the same optimizer names as the June module, and a test session can import
@@ -1083,3 +1088,117 @@ def test_dense_newton_schulz_first_changes_only_the_train_step(
         """
         ),
     )
+
+
+def test_folded_expert_newton_schulz_tracks_the_quintic():
+    # ``fold_linear`` evaluates each iteration's ``a * X + B @ X`` as ``(B + a * I) @ X``. Against the quintic in f64
+    # (bf16-rounded coefficients, as both bf16 programs use), on a wide and a tall bank: the folded result is as close
+    # as the default's (both round to bf16 at every product), not bitwise the default's, and the default is still the
+    # original ``a * X + B @ X`` loop bit for bit.
+    coefficients = [
+        tuple(float(np.float32(ml_dtypes.bfloat16(v))) for v in abc) for abc in NEWTON_SCHULZ_COEFFICIENTS["quintic"]
+    ]
+
+    def quintic_f64(x):
+        x = x.astype(np.float64)
+        transpose = x.shape[0] > x.shape[1]
+        x = x.T if transpose else x
+        x = x / (np.linalg.norm(x) + 1e-8)
+        for a, b, c in coefficients:
+            gram = x @ x.T
+            x = a * x + (b * gram + c * gram @ gram) @ x
+        return x.T if transpose else x
+
+    def original(x):
+        # The loop before ``fold_linear`` (``_zeropower_via_newtonschulz_local`` at 289ad54f00).
+        x = x.astype(jnp.bfloat16)
+        x = x / (jnp.linalg.norm(x) + 1e-8)
+        transpose = x.shape[0] > x.shape[1]
+        x = x.T if transpose else x
+        for a, b, c in NEWTON_SCHULZ_COEFFICIENTS["quintic"]:
+            gram = jnp.einsum("ik,jk->ij", x, x)
+            mixed = b * gram + c * jnp.einsum("ik,kj->ij", gram, gram)
+            x = a * x + jnp.einsum("ik,kj->ij", mixed, x)
+        return (x.T if transpose else x).astype(jnp.float32)
+
+    def relative_distance(x, y):
+        return float(np.linalg.norm(x - y) / np.linalg.norm(y))
+
+    rng = np.random.default_rng(0)
+    for shape in ((3, 96, 256), (3, 256, 96)):
+        bank = rng.standard_normal(shape).astype(np.float32)
+
+        def run(fn, bank=bank):
+            return np.asarray(jax.jit(jax.vmap(fn))(jnp.asarray(bank)).astype(jnp.float32))
+
+        default = run(lambda x: _zeropower_via_newtonschulz_local(x, 5, 1e-8, "quintic"))
+        folded = run(lambda x: _zeropower_via_newtonschulz_local(x, 5, 1e-8, "quintic", fold_linear=True))
+        np.testing.assert_array_equal(default, run(original))
+        assert not np.array_equal(folded, default)
+        for d, f, x in zip(default, folded, bank, strict=True):
+            ideal = quintic_f64(x)
+            d_error, f_error = relative_distance(d, ideal), relative_distance(f, ideal)
+            # bf16 Newton-Schulz lands within about 1e-2 of the f64 polynomial; a missing or misplaced a * I moves
+            # the result by O(1).
+            assert f_error <= max(1.5 * d_error, 2e-2), (shape, d_error, f_error)
+            assert relative_distance(f, d) <= 5e-2, (shape, relative_distance(f, d))
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("dense", ["replicated", "packed"])
+def test_folded_expert_newton_schulz_changes_only_the_expert_updates(dense):
+    # June's MuonH with ``expert_ns_fold_linear`` on the AMD copy's tree with ZeRO-1, three steps against the default:
+    # the optimizer state (momentum) and every dense update are bit for bit the default's, and only the 4-D expert
+    # banks' updates move, by about the bf16 rounding of Newton-Schulz (packed: through _dense_ns_first's hook).
+    out = _run_on(
+        4,
+        f"""
+        import optax
+
+        from experiments.amd.june_67b_a2b import model as amd
+        from experiments.amd.june_67b_a2b.parallel import zero1_sharded
+        from experiments.amd.june_67b_a2b.test_train import CONFIG
+        from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
+
+        mesh = compact_grug_mesh(expert_axis_size=2, replica_axis_size=2)
+
+
+        def run(fold):
+            config = GrugMoeMuonHConfig(
+                learning_rate=0.02, warmup=0.0, rmsnorm_to_adam=True, dense_orthogonalization={dense!r},
+                expert_ns_fold_linear=fold,
+            )
+            transform = config.build(num_train_steps=10)
+            with jax.set_mesh(mesh):
+                params = zero1_sharded(amd.Transformer.init(CONFIG, key=jax.random.PRNGKey(0)))
+                state = jax.jit(transform.init)(params)
+                step = jax.jit(transform.update)
+                out = []
+                for i in range(3):
+                    grads = jax.tree.map(
+                        lambda p: jax.random.normal(jax.random.key(i), p.shape, p.dtype, out_sharding=p.sharding), params
+                    )
+                    updates, state = step(grads, state, params)
+                    out.append((host(updates), host(state)))
+                    params = optax.apply_updates(params, updates)
+            return out
+
+
+        default, folded = run(False), run(True)
+        moved = []
+        for (ref_updates, ref_state), (updates, state) in zip(default, folded, strict=True):
+            assert_bitwise(state, ref_state, "optimizer state")
+            pairs = zip(jax.tree_util.tree_leaves_with_path(updates), jax.tree.leaves(ref_updates), strict=True)
+            for (path, x), y in pairs:
+                if x.ndim != 4:
+                    assert np.array_equal(x, y), ("dense update", jax.tree_util.keystr(path))
+                    continue
+                distance = relative_distance(x, y)
+                assert distance <= 5e-2, ("expert update", jax.tree_util.keystr(path), distance)
+                moved.append(distance)
+        assert len(moved) == 9 and max(moved) > 0, moved
+        print("ok", ["%.2e" % d for d in moved])
+        """,
+    )
+    assert "ok" in out
+    print(out)

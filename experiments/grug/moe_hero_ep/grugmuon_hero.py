@@ -13,6 +13,10 @@ array-stacked. The transform orthogonalizes each Muon leaf:
   sharding without gathering the matrix dimensions, optionally using QuACK's symmetric GEMM
   for ``X @ X.T``.
 
+``fold_linear`` (4-D expert stacks only, off by default) evaluates each iteration's ``a * X + B @ X`` as
+``(B + a * I) @ X``: the linear term rides the ``B @ X`` product instead of an f32 elementwise pass over ``X``
+(see ``_zeropower_via_newtonschulz_local``). It changes the rounding, so it is not bitwise against the default.
+
 The optimizer config (routing, LR groups, the MuonH hyperball step) lives in ``optimizer.py``.
 """
 
@@ -58,8 +62,10 @@ def _grug_scale_with_muon_hero(
     coefficient_type="quintic",
     *,
     use_syrk: bool = True,
+    fold_linear: bool = False,
 ):
-    """Muon gradient transformation for the stacked hero model (2D/3D/4D leaves)."""
+    """Muon gradient transformation for the stacked hero model (2D/3D/4D leaves). ``fold_linear``: the 4-D
+    leaves' Newton-Schulz folds ``a * X`` into the ``B @ X`` product (``_zeropower_via_newtonschulz_local``)."""
     steps = int(steps)
 
     def init_fn(params):
@@ -107,6 +113,7 @@ def _grug_scale_with_muon_hero(
                     coefficient_type,
                     use_syrk,
                     target_sharding=_target_named_sharding(param),
+                    fold_linear=fold_linear,
                 )
 
             fan_in, fan_out = updated.shape[-2:]
@@ -134,6 +141,7 @@ def _grug_scale_with_muon_hero(
                 use_syrk,
                 target_sharding=_target_named_sharding(param),
                 cast=False,
+                fold_linear=fold_linear,
             )
 
         orthogonal = orthogonalized(
@@ -197,8 +205,17 @@ def _zeropower_via_newtonschulz_local(
     steps: int = 5,
     eps: float = 1e-7,
     coefficient_type: CoefficientType = "quintic",
+    fold_linear: bool = False,
 ) -> jax.Array:
-    """Run Newton-Schulz on a matrix that is already local to one device."""
+    """Run Newton-Schulz on a matrix that is already local to one device.
+
+    ``fold_linear`` computes each iteration's ``a * X + B @ X`` as one product ``(B + a * I) @ X``, adding ``a`` to
+    ``B``'s diagonal in the same bf16 elementwise pass that forms ``B``. The default keeps ``a * X`` separate, and on
+    GPU XLA (excess precision) then carries ``X`` in f32 across the iterations: one f32 read and write of the whole
+    ``X`` per iteration, more than half of the expert Newton-Schulz' elementwise traffic. Folded, ``X`` stays bf16
+    between the products and is never touched outside them; ``B + a * I`` and the product round differently, so the
+    result is not bitwise against the default.
+    """
     assert X.ndim == 2
     orig_dtype = X.dtype
     X = X.astype(jnp.bfloat16)
@@ -214,7 +231,10 @@ def _zeropower_via_newtonschulz_local(
         a, b, c = coeffs[i % len(coeffs)]
         A = jnp.einsum("ik,jk->ij", X, X)
         B = b * A + c * jnp.einsum("ik,kj->ij", A, A)
-        X = a * X + jnp.einsum("ik,kj->ij", B, X)
+        if fold_linear:
+            X = jnp.einsum("ik,kj->ij", B + a * jnp.eye(B.shape[-1], dtype=B.dtype), X)
+        else:
+            X = a * X + jnp.einsum("ik,kj->ij", B, X)
 
     if transpose:
         X = X.T
@@ -226,8 +246,10 @@ def _newtonschulz_batched_syrk(
     steps: int,
     eps: float,
     coefficient_type: CoefficientType,
+    fold_linear: bool = False,
 ) -> jax.Array:
-    """Run batched Newton-Schulz with QuACK symmetric products (X @ X.T)."""
+    """Run batched Newton-Schulz with QuACK symmetric products (X @ X.T). ``fold_linear`` as in
+    ``_zeropower_via_newtonschulz_local``."""
     quack_symmetric_gemm = import_module("levanter.grug._moe.quack_symmetric_cute").quack_symmetric_gemm
 
     orig_dtype = X.dtype
@@ -243,7 +265,10 @@ def _newtonschulz_batched_syrk(
         a, b, c = coeffs[i % len(coeffs)]
         A = quack_symmetric_gemm(X)
         B = b * A + c * quack_symmetric_gemm(A)
-        X = a * X + jnp.matmul(B, X)
+        if fold_linear:
+            X = jnp.matmul(B + a * jnp.eye(B.shape[-1], dtype=B.dtype), X)
+        else:
+            X = a * X + jnp.matmul(B, X)
 
     if transpose:
         X = jnp.swapaxes(X, -1, -2)
@@ -261,6 +286,7 @@ def _newtonschulz_4d_bank_sharded(
     coefficient_type: CoefficientType,
     use_syrk: bool,
     cast: bool = True,
+    fold_linear: bool = False,
 ) -> jax.Array:
     """Run 4-D Newton-Schulz over a bank-sharded stack, splitting spare axes across layers. ``cast=False`` returns
     the bf16 result instead of casting it to ``x``'s dtype."""
@@ -288,14 +314,16 @@ def _newtonschulz_4d_bank_sharded(
         def local_update(stack):
             local_layers, local_experts, local_d, local_last = stack.shape
             flat = jax.lax.reshape(stack, (local_layers * local_experts, local_d, local_last))
-            updated = _newtonschulz_batched_syrk(flat, steps, eps, coefficient_type)
+            updated = _newtonschulz_batched_syrk(flat, steps, eps, coefficient_type, fold_linear)
             return jax.lax.reshape(updated, stack.shape)
 
     else:
 
         def local_update(stack):
             return jax.vmap(
-                jax.vmap(lambda matrix: _zeropower_via_newtonschulz_local(matrix, steps, eps, coefficient_type))
+                jax.vmap(
+                    lambda matrix: _zeropower_via_newtonschulz_local(matrix, steps, eps, coefficient_type, fold_linear)
+                )
             )(stack)
 
     updated_distributed = shard_map(
@@ -320,16 +348,18 @@ def _newtonschulz_4d_distributed(
     use_syrk: bool,
     target_sharding: NamedSharding | None = None,
     cast: bool = True,
+    fold_linear: bool = False,
 ) -> jax.Array:
     """Run Newton-Schulz without gathering matrix dimensions.
 
     Preserve the parameter layout in the update so a composite expert/context
     bank does not become context-replicated with its master and momentum state.
     ``cast=False`` returns the bf16 result (on a mesh) instead of casting it to ``x``'s dtype.
+    ``fold_linear`` as in ``_zeropower_via_newtonschulz_local``.
     """
 
     def local_ns(matrix):
-        return _zeropower_via_newtonschulz_local(matrix, steps, eps, coefficient_type)
+        return _zeropower_via_newtonschulz_local(matrix, steps, eps, coefficient_type, fold_linear)
 
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
@@ -351,7 +381,7 @@ def _newtonschulz_4d_distributed(
     # splits the bank over context, and the merged 3-D path below would gather it whole.
     if math.prod(int(mesh.shape.get(axis, 1)) for axis in bank_axes) > 1:
         return _newtonschulz_4d_bank_sharded(
-            x, mesh, mesh_shape_items, orig_4d_spec, bank_axes, steps, eps, coefficient_type, use_syrk, cast
+            x, mesh, mesh_shape_items, orig_4d_spec, bank_axes, steps, eps, coefficient_type, use_syrk, cast, fold_linear
         )
 
     merged = layers * expert_count
@@ -381,7 +411,7 @@ def _newtonschulz_4d_distributed(
     x_distributed = reshard(x_flat, target_3d_spec)
     if use_syrk:
         updated_distributed = shard_map(
-            lambda stack: _newtonschulz_batched_syrk(stack, steps, eps, coefficient_type),
+            lambda stack: _newtonschulz_batched_syrk(stack, steps, eps, coefficient_type, fold_linear),
             mesh=mesh,
             in_specs=target_3d_spec,
             out_specs=target_3d_spec,

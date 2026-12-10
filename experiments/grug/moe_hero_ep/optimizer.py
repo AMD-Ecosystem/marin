@@ -180,8 +180,10 @@ def scale_with_grug_muonh(
     coefficient_type: CoefficientType = "quintic",
     use_syrk: bool = True,
     expert_normalization: ExpertNormalization = ExpertNormalization.ALL_EXPERTS,
+    fold_linear: bool = False,
 ) -> optax.GradientTransformation:
-    """MuonH transform for the stacked hero model: Newton-Schulz direction + Frobenius hyperball step."""
+    """MuonH transform for the stacked hero model: Newton-Schulz direction + Frobenius hyperball step.
+    ``fold_linear``: see ``grugmuon_hero._zeropower_via_newtonschulz_local`` (4-D leaves; not bitwise)."""
     expert_normalization = ExpertNormalization(expert_normalization)
     muon_transform = _grug_scale_with_muon_hero(
         momentum=momentum,
@@ -190,6 +192,7 @@ def scale_with_grug_muonh(
         muon_eps=muon_eps,
         coefficient_type=coefficient_type,
         use_syrk=use_syrk,
+        fold_linear=fold_linear,
     )
 
     def init_fn(params):

@@ -464,6 +464,10 @@ class GrugMoeMuonHConfig(OptimizerConfig):
     (each device updates only its own matrices; a 32-bit gather) instead of running them replicated on the gathered
     bf16 directions. Not bitwise against ``replicated`` (the hyperball norms reduce in another order: a few ulps of the
     parameter). Off by default; for the GPU A/B."""
+    expert_ns_fold_linear: bool = False
+    """Newton-Schulz of the 4-D expert banks: compute each iteration's ``a * X + B @ X`` as ``(B + a * I) @ X``, so
+    ``X`` stays bf16 between the products and the f32 elementwise update of ``X`` goes away (GPU: about 30 ms per
+    step on June 67B, 16 experts per GPU). Rounds differently (not bitwise against the default); off by default."""
 
     def build(self, num_train_steps):
         n = self.schedule_num_train_steps_override or num_train_steps
@@ -491,7 +495,12 @@ class GrugMoeMuonHConfig(OptimizerConfig):
                     dense_owner_tail=self.dense_owner_tail,
                 )
                 # Levanter's generic Newton-Schulz passes 4-D directions through unorthogonalised.
-                hero = scale_with_hero_muonh(**common, use_syrk=False, expert_normalization=self.expert_normalization)
+                hero = scale_with_hero_muonh(
+                    **common,
+                    use_syrk=False,
+                    expert_normalization=self.expert_normalization,
+                    fold_linear=self.expert_ns_fold_linear,
+                )
                 # The same transform's two halves (scale_with_hero_muonh), for _dense_ns_first.
                 hero_muon = _grug_scale_with_muon_hero(
                     momentum=self.momentum,
@@ -500,6 +509,7 @@ class GrugMoeMuonHConfig(OptimizerConfig):
                     muon_eps=self.muon_epsilon,
                     coefficient_type=self.coefficient_type,
                     use_syrk=False,
+                    fold_linear=self.expert_ns_fold_linear,
                 )
 
                 def hero_hyperball(params, updates):
