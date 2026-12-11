@@ -45,10 +45,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from fray.types import ResourceConfig
 from huggingface_hub import __version__ as hf_hub_version
+from huggingface_hub import constants as hf_constants
 from marin.datakit.download import stack_v3
-from marin.datakit.normalize import NormalizedData, normalize_step
+from marin.datakit.normalize import NormalizedData, generate_id, normalize_step
 from marin.datakit.source_key import datakit_source_key
-from marin.execution.artifact import read_artifact
+from marin.execution.artifact import read_artifact, read_record
 from marin.execution.step_runner import step_is_built
 from marin.execution.step_spec import StepSpec
 from marin.processing.classification.deduplication.cluster_verify import ClusterVerifiedFuzzyDupsAttrData
@@ -81,6 +82,9 @@ BOILERPLATE = "zz-boilerplate"
 # Word-edit rates of the near-dup control: at 2% of words MinHash (26 bands x 11 rows, 5-grams) should catch nearly
 # every copy (5-gram Jaccard ~0.8); at 10% (Jaccard ~0.4) it should catch almost none.
 NEAR_DUP_RATES = (0.02, 0.10)
+# MinHash 26 bands x 11 rows: Jaccard ~0.8 (2% edits) is caught ~95%, ~0.4 (10% edits) almost never.
+NEAR_DUP_MIN_CAUGHT = 0.8
+NEAR_DUP_MAX_CAUGHT = 0.2
 NORMALIZE_RESOURCES = ResourceConfig(cpu=2, ram="16g", disk="20g")
 STACK_V3_NORMALIZE_RESOURCES = ResourceConfig(cpu=2, ram="64g", disk="10g")
 
@@ -183,9 +187,10 @@ def write_controls(finemath_file: str, root: Path, near_dup_docs: int, boilerpla
     - ``zz-canary-dup``: a symlink to the finemath file. Every record id repeats a finemath id, and exact dedup keeps
       the first source by sorted name, so it should mark the canary's rows (after normalize's in-shard dedup).
     - ``zz-near-dup``: the first ``near_dup_docs`` finemath documents with words replaced at each rate of
-      :data:`NEAR_DUP_RATES` (half each).
-    - ``zz-boilerplate``: ``boilerplate_docs`` near-identical pages, one fuzzy cluster over the large-cluster
-      threshold (100,000 members).
+      :data:`NEAR_DUP_RATES` (half each); ``orig_id`` is the original's normalized id.
+    - ``zz-boilerplate``: ``boilerplate_docs`` near-identical pages, one fuzzy cluster that the large-cluster
+      step should list once it reaches its minimum size (100,000 members). Verification does not mark these:
+      past 256 members it probes only n-grams with postings of at most 512, and only the unique header qualifies.
     """
     canary = root / CANARY / Path(finemath_file).name
     canary.parent.mkdir(parents=True, exist_ok=True)
@@ -204,7 +209,8 @@ def write_controls(finemath_file: str, root: Path, near_dup_docs: int, boilerpla
     edited = [_edit_words(t, r, rng) for t, r in zip(texts, rates, strict=True)]
     near = root / NEAR_DUP / "near-dup.parquet"
     near.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"text": edited, "edit_rate": rates}), near)
+    orig_ids = [generate_id(t) for t in texts]
+    pq.write_table(pa.table({"text": edited, "edit_rate": rates, "orig_id": orig_ids}), near)
 
     boiler = root / BOILERPLATE / "boilerplate.parquet"
     boiler.parent.mkdir(parents=True, exist_ok=True)
@@ -342,6 +348,11 @@ def set_environment(plan: Plan, workers: int, scratch: str) -> None:
     ):
         os.environ.pop(k, None)
     tempfile.tempdir = None
+    # huggingface_hub reads these at import; the driver imported it before the plan was known.
+    hf_constants.HF_HOME = plan.hf_home
+    hf_constants.HF_HUB_CACHE = os.path.join(plan.hf_home, "hub")
+    hf_constants.HF_ASSETS_CACHE = os.path.join(plan.hf_home, "assets")
+    hf_constants.HF_HUB_OFFLINE = True
 
 
 def stage_tokenizer(hf_home: str) -> str:
@@ -463,23 +474,42 @@ def dup_counts(artifact_path: str, schema, normalize: dict[str, StepSpec]) -> di
     return out
 
 
-def near_dup_caught(verify_path: str, normalize: dict[str, StepSpec]) -> dict[str, float]:
-    """Share of each near-dup edit rate's rows that verify marked as fuzzy duplicates."""
+def near_dup_caught(verify_path: str, normalize: dict[str, StepSpec]) -> dict[str, dict]:
+    """Per near-dup edit rate, the share of copies that verify put in one cluster with their original.
+
+    Verify lists only the removed member of each pair, never the representative, so a pair counts as caught
+    when both ids map to the same ``dup_cluster_id`` (a representative maps through ``dup_representative_id``).
+    Copies whose edits left the text unchanged are reported apart: they are exact duplicates.
+    """
     data = read_artifact(verify_path, ClusterVerifiedFuzzyDupsAttrData)
-    norm = read_artifact(normalize[NEAR_DUP].output_path, NormalizedData)
-    entry = data.sources.get(datakit_source_key(norm.main_output_dir))
-    marked: set[str] = set()
-    if entry is not None:
+    cluster_of: dict[str, str] = {}
+    for entry in data.sources.values():
         for p in Path(entry.attr_dir).glob("*.parquet"):
-            t = pq.read_table(p, columns=["id", "dup_doc"]).to_pylist()
-            marked |= {r["id"] for r in t if r["dup_doc"]}
-    by_rate: dict[float, list[int]] = {}
+            cols = pq.read_table(p, columns=["id", "dup_doc", "dup_cluster_id", "dup_representative_id"])
+            for r in cols.to_pylist():
+                if r["dup_doc"]:
+                    cluster_of[r["id"]] = r["dup_cluster_id"]
+                    cluster_of[r["dup_representative_id"]] = r["dup_cluster_id"]
+    norm = read_artifact(normalize[NEAR_DUP].output_path, NormalizedData)
+    by_rate: dict[str, dict] = {}
     for p in sorted(Path(norm.main_output_dir).glob("*.parquet")):
-        for r in pq.read_table(p, columns=["id", "edit_rate"]).to_pylist():
-            by_rate.setdefault(r["edit_rate"], [0, 0])
-            by_rate[r["edit_rate"]][0] += 1
-            by_rate[r["edit_rate"]][1] += r["id"] in marked
-    return {f"{rate:.2f}": caught / total for rate, (total, caught) in sorted(by_rate.items()) if total}
+        for r in pq.read_table(p, columns=["id", "edit_rate", "orig_id"]).to_pylist():
+            c = by_rate.setdefault(f"{r['edit_rate']:.2f}", {"copies": 0, "unchanged": 0, "caught": 0})
+            if r["id"] == r["orig_id"]:
+                c["unchanged"] += 1
+                continue
+            c["copies"] += 1
+            cid = cluster_of.get(r["id"])
+            c["caught"] += cid is not None and cid == cluster_of.get(r["orig_id"])
+    for c in by_rate.values():
+        c["share"] = round(c["caught"] / c["copies"], 3) if c["copies"] else None
+    return dict(sorted(by_rate.items()))
+
+
+def large_cluster_sizes(large_path: str) -> list[int]:
+    """Member counts of the clusters the large-cluster step listed, largest first."""
+    table = pq.read_table(Path(large_path) / "large_clusters.parquet", columns=["size"])
+    return sorted(table.column("size").to_pylist(), reverse=True)
 
 
 def summarize(plan: Plan, workers: int) -> dict:
@@ -567,13 +597,20 @@ def summarize(plan: Plan, workers: int) -> dict:
                 caught = near_dup_caught(verify.output_path, normalize)
                 controls["near_dup_caught_share"] = caught
                 low, high = (f"{r:.2f}" for r in NEAR_DUP_RATES)
-                controls["near_dup_ok"] = caught.get(low, 0) >= 0.8 and caught.get(high, 1) <= 0.2
-            if BOILERPLATE in fz:
-                n = norm_rows.get(BOILERPLATE, 0)
-                controls["boilerplate_ok"] = n > 0 and fz[BOILERPLATE] >= 0.99 * n
-        plan_step = next(s for s in steps.all_steps if s.name == "datakit/large_fuzzy_clusters")
-        if step_is_built(plan_step):
-            controls["large_cluster_counters"] = metrics.artifact_counters(plan_step.output_path)
+                share = {rate: c["share"] for rate, c in caught.items()}
+                controls["near_dup_ok"] = (share.get(low) or 0) >= NEAR_DUP_MIN_CAUGHT and (
+                    share.get(high) or 0
+                ) <= NEAR_DUP_MAX_CAUGHT
+        large = next(s for s in steps.all_steps if s.name == "datakit/large_fuzzy_clusters")
+        if step_is_built(large):
+            sizes = large_cluster_sizes(large.output_path)
+            minimum = read_record(large.output_path).result["params"]["minimum_size"]
+            controls["large_clusters"] = {"minimum_size": minimum, "count": len(sizes), "largest": sizes[:5]}
+            n = norm_rows.get(BOILERPLATE, 0)
+            if n >= minimum:
+                controls["boilerplate_ok"] = bool(sizes) and sizes[0] >= 0.99 * n
+            elif BOILERPLATE in norm_rows:
+                controls["boilerplate_ok"] = f"n/a: {n} docs < minimum_size {minimum}"
     except Exception as e:  # the summary must still be written when the DAG is incomplete
         controls["error"] = f"{type(e).__name__}: {e}"
     families: dict[str, dict] = {}
@@ -666,7 +703,7 @@ def cmd_check(args: argparse.Namespace) -> None:
     if "error" in c:
         problems.append(c["error"])
     for key in ("canary_caught", "near_dup_ok", "boilerplate_ok"):
-        if plan.controls and c.get(key) is not True:
+        if plan.controls and c.get(key) is not True and not str(c.get(key)).startswith("n/a"):
             problems.append(f"control {key} = {c.get(key)}")
     print((mdir / "summary.org").read_text())
     if problems:

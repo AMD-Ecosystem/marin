@@ -103,6 +103,7 @@ def test_quintile_calibration_gives_uniform_buckets():
 
 def test_stub_d_patches_both_sides():
     stub_decon.apply()
+    stub_decon.apply()  # build and check both apply it in one process
     assert "GPQA Diamond" not in reference_pipeline.AA_BENCHMARK_NAMES
     assert prepare_eval_corpus.AA_BENCHMARK_NAMES == reference_pipeline.AA_BENCHMARK_NAMES
     assert reference_pipeline.EVALS_RELATIVE.endswith(stub_decon.EVAL_CORPUS_VERSION)

@@ -57,6 +57,8 @@ COVERAGE_VERSION = f"stubd1-{pinned_references.COVERAGE_VERSION}"
 
 _ORIGINAL_REFERENCE_CATALOG = pinned_references.reference_catalog
 _ORIGINAL_LMH_LEAF_TASK_COUNTS = dict(prepare_eval_corpus.LMH_LEAF_TASK_COUNTS)
+_ORIGINAL_AA_EVALS = prepare_eval_corpus.AA_EVALS
+_ORIGINAL_LMH_TASK_NAMES = prepare_eval_corpus._lmh_task_names
 
 
 def reference_catalog() -> tuple[pinned_references.ReferenceSource, ...]:
@@ -69,12 +71,15 @@ def _lmh_task_names() -> list[str]:
 
 
 def apply() -> None:
-    """Point the eval-corpus preparation and the reference DAG's decontamination steps at the STUB-D lists."""
+    """Point the eval-corpus preparation and the reference DAG's decontamination steps at the STUB-D lists.
+
+    Idempotent: every list is derived from the upstream originals captured at import.
+    """
     evals_relative = f"datakit/decontam/evals/{EVAL_CORPUS_VERSION}"
-    aa_evals = tuple(cfg for cfg in prepare_eval_corpus.AA_EVALS if cfg.name not in GATED_AA_BENCHMARKS)
-    if len(aa_evals) != len(prepare_eval_corpus.AA_EVALS) - len(GATED_AA_BENCHMARKS):
+    aa_evals = tuple(cfg for cfg in _ORIGINAL_AA_EVALS if cfg.name not in GATED_AA_BENCHMARKS)
+    if len(aa_evals) != len(_ORIGINAL_AA_EVALS) - len(GATED_AA_BENCHMARKS):
         raise ValueError(f"AA_EVALS does not list every gated benchmark {GATED_AA_BENCHMARKS}")
-    unknown = set(LMH_TASKS) - set(prepare_eval_corpus._lmh_task_names())
+    unknown = set(LMH_TASKS) - set(_ORIGINAL_LMH_TASK_NAMES())
     if unknown:
         raise ValueError(f"STUB-D lm-eval tasks are not configured upstream: {sorted(unknown)}")
     aa_names = tuple(cfg.name for cfg in aa_evals)
