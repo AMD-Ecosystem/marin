@@ -592,9 +592,10 @@ def _tensorstore_write_context(config: TensorStoreWriteConfig, file_io_locking: 
     spec["cache_pool#remote"] = {"total_bytes_limit": config.cache_pool_bytes}
     spec["data_copy_concurrency"] = {"limit": config.data_copy_concurrency}
     if file_io_locking is not None:
-        spec["file_io_locking"] = {"mode": file_io_locking}
+        locking: dict[str, str] = {"mode": file_io_locking}
         if file_io_locking == "lockfile":
-            spec["file_io_locking"]["acquire_timeout"] = config.file_io_lock_timeout
+            locking["acquire_timeout"] = config.file_io_lock_timeout
+        spec["file_io_locking"] = locking
     return ts.Context(spec)
 
 
