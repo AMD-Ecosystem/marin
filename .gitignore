@@ -232,6 +232,8 @@ gha-creds-*.json
 **/*.jsonl
 # Echo's judged search corpus is source, not a run artifact.
 !infra/marina/apps/echo/benchmarks/*.jsonl
+# Checkpoint tier benchmark records are the evidence behind RESULTS.md.
+!lib/levanter/scripts/bench/checkpoint_tiers/results/*.jsonl
 scr/*
 .weaver/
 
