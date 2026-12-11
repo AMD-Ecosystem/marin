@@ -217,6 +217,41 @@ directory listings differ still restore the same step.
 | `checkpointer.write.file_io_locking`       | File-driver lock while a key commits: `os`, `lockfile`, or `none`. Unset uses the default above. | lock file when several processes save to a local or NFS path |
 | `checkpointer.write.local_spill_path`      | Node-local directory for the part of a share that `max_staged_host_bytes` cannot hold. It drains to the checkpoint in the background. | unset |
 
+#### Hiding Checkpoint I/O Behind Training
+
+Set `local_spill_path` on every node and leave `max_staged_host_bytes` at its default:
+
+```yaml
+trainer:
+  checkpointer:
+    save_interval: 30m
+    write:
+      local_spill_path: /scratch/ckpt-spill   # a directory on each node's own disk
+```
+
+In Python, `CheckpointerConfig(write=TensorStoreWriteConfig(local_spill_path="/scratch/ckpt-spill"))` does the same.
+The checkpoint itself still goes to `base_path`, which can be a shared filesystem or an object store.
+
+Each node needs:
+
+* free space in `local_spill_path` for its share minus `max_staged_host_bytes`. The path is created if it is
+  missing and must not be a URL. A save that cannot fit raises.
+* host memory for about twice `max_staged_host_bytes`, plus the parked part of the share, while a drain overlaps
+  a save. A rise of 100 GiB per node was measured for a 170 GiB share at the default budget.
+* a save interval longer than the drain, which takes about the share divided by the node's write rate to the
+  checkpoint store. At 0.85 GiB/s per node, a 170 GiB share drains in about 200 s.
+
+Check that the tiers are active in the process 0 log. A save through them logs
+`Checkpoint snapshot placed ... in host memory, ... in local disk ...`. A save that fits in host memory
+logs only the host memory part. A save without `local_spill_path` that does not fit logs
+`Checkpoint staged ... GiB peak against a ... GiB budget` and blocks until the overflow is written.
+
+On 2 and 3 nodes with 65 to 170 GiB per node, this cut the training time lost to checkpointing by 76-89% against
+direct writes to NFS. In a sweep with a 170 GiB share, budgets of 64 and 128 GiB gave smaller reductions (51% and
+19%) than the default 16 GiB (89%). The first save stalled 88 s and 108 s at those budgets and 30 s at 16 GiB. The
+measurements are in `lib/levanter/scripts/bench/checkpoint_tiers/RESULTS.md`, and
+`lib/levanter/scripts/bench/checkpoint_tiers/README.md` lists the commands to reproduce them.
+
 #### Checkpoint Telemetry
 
 Checkpoint debug mode publishes numeric data from each JAX process to Finelog. This configuration disables allocation tracing and forced garbage collection:
