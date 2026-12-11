@@ -88,7 +88,7 @@ def optimizer_config(args: argparse.Namespace, *, batch_size: int, seq_len: int,
         learning_rate = ADAMW_LEARNING_RATE if args.learning_rate is None else args.learning_rate
         return AdamConfig(learning_rate=learning_rate, warmup=0.0)
     budget = argparse.Namespace(
-        **vars(args), train_tokens=args.steps * batch_size * seq_len, warmup=0.0, min_lr_ratio=None
+        **vars(args), train_tokens=args.steps * batch_size * seq_len, warmup=0.0, min_lr_ratio=None, lr_schedule=None
     )
     return slurm_train.optimizer_config(budget, batch_size=batch_size, seq_len=seq_len, hidden_dim=hidden_dim)
 
