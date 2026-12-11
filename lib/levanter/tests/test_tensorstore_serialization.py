@@ -866,3 +866,11 @@ def test_a_leaf_absent_from_the_exemplar_is_not_read_back():
 
     assert restored["params"].dtype == jnp.bfloat16
     assert_trees_not_close(restored["params"].astype(jnp.float32), fp32)
+
+
+def test_lockfile_context_carries_acquire_timeout():
+    config = TensorStoreWriteConfig(file_io_lock_timeout="7m")
+    context = tensorstore_serialization._tensorstore_write_context(config, "lockfile")
+    assert context["file_io_locking"].to_json() == {"mode": "lockfile", "acquire_timeout": "7m"}
+    os_context = tensorstore_serialization._tensorstore_write_context(config, "os")
+    assert "acquire_timeout" not in os_context["file_io_locking"].to_json()
