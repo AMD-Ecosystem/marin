@@ -44,13 +44,14 @@ import optax
 from fray.cluster import ResourceConfig
 from haliax import Axis
 from haliax.partitioning import set_mesh
+from jax.experimental import multihost_utils
 from jax.sharding import Mesh, get_abstract_mesh, reshard
 from jax.sharding import PartitionSpec as P
 from jax.tree_util import register_dataclass
 from jaxtyping import PRNGKeyArray
 from levanter.callbacks.state_adapter import StateCallbackRunner
 from levanter.callbacks.watch import WatchConfig, compute_watch_stats
-from levanter.checkpoint import Checkpointer
+from levanter.checkpoint import Checkpointer, CheckpointRetention
 from levanter.data.dataset import AsyncDataset
 from levanter.data.loader import DataLoader
 from levanter.data.text.datasets import LmDataConfig, NamedLmDataset
@@ -1052,6 +1053,24 @@ class _DispatchedStep:
     done_time: float | None = None
 
 
+@dataclass(frozen=True)
+class TrainOutcome:
+    """How a training run stopped: at ``num_train_steps`` (finished) or at a preemption sync point, after saving."""
+
+    step: int
+    """The step the final state is at: the number of updates it holds."""
+    preempted: bool
+
+
+def _save_for_preemption(checkpointer: Checkpointer, state: GrugTrainState, step: int) -> None:
+    """Save ``state`` at ``step`` as a temporary checkpoint (the next save's retention replaces it), unless the step
+    policy already saved this step, and wait until the write has finished."""
+    checkpointer.request_checkpoint(CheckpointRetention.TEMPORARY)
+    # A no-op when on_step already saved this step; the wait below still covers that save.
+    checkpointer.on_step(tree=_checkpointed(state), step=step)
+    checkpointer.wait_until_finished()
+
+
 def _train_loop(
     train_step: Callable,
     state: GrugTrainState,
@@ -1065,9 +1084,15 @@ def _train_loop(
     diagnose_numerics: bool,
     hooks_read_state: Callable[[int], bool],
     step_eval: _LoadedStepEval | None = None,
-) -> GrugTrainState:
+) -> tuple[GrugTrainState, TrainOutcome]:
     """Run ``train_step`` on batches from ``iterator`` up to ``num_train_steps``, then the forced hooks and the
-    checkpointer's final save on the final state, which it returns.
+    checkpointer's final save on the final state, which it returns with how the run stopped.
+
+    With a checkpointer the loop also stops at a preemption sync point: when a process got SIGTERM (JAX's preemption
+    notifier, armed by ``jax.distributed.initialize``), ``reached_preemption_sync_point`` turns True on every process
+    at the same step. The loop then finishes the pending step, saves a temporary checkpoint at that step, waits until
+    it is written, and returns ``preempted`` without the forced hooks and the final save. Without jax.distributed the
+    check is always False.
 
     Step N's metrics come to the host in one transfer after step N+1 is dispatched, so the host work runs while the
     devices compute: its loss is checked (``_check_step_numerics``), its hooks run, its metrics are logged. The last
@@ -1090,6 +1115,7 @@ def _train_loop(
     last_duration = 0.0
     first_step = next_step
     eval_compiled = False
+    preempted = False
 
     def fetch(record: _DispatchedStep) -> dict:
         if record.host_metrics is None:
@@ -1182,20 +1208,35 @@ def _train_loop(
                         _check_step_numerics(fetch(record), next_step, diagnose_numerics)
             if checkpointer is not None:
                 checkpointer.on_step(tree=_checkpointed(state), step=next_step)
+                # Every process calls this at every step; the last step stops the loop anyway.
+                if next_step < num_train_steps and multihost_utils.reached_preemption_sync_point(next_step):
+                    if pending is not None:
+                        with exit_if_hung(None if pending.may_compile else step_timeout):
+                            fetch(pending)
+                        finish(pending, None)
+                        pending = None
+                    logger.info("preemption sync point at step %d: saving a temporary checkpoint", next_step)
+                    _save_for_preemption(checkpointer, state, next_step)
+                    preempted = True
+                    break
     except BaseException:
         logger.exception("Fatal error in grug training loop; skipping final callbacks/checkpoint to preserve root cause")
         raise
+    if preempted:
+        return state, TrainOutcome(next_step, preempted=True)
     # Mirror classic trainer behavior: force callbacks on the last completed step.
     state_callbacks.run(state, loss=last_loss, step_duration=last_duration, force=True)
     if checkpointer is not None:
         # Unless the last step's state is already saved for good (a step-policy save): it would be written again.
         checkpointer.save_final_checkpoint(tree=_checkpointed(state), step=next_step)
         checkpointer.wait_until_finished()
-    return state
+    return state, TrainOutcome(next_step, preempted=False)
 
 
-def _run_grug_local(config: GrugRunConfig, *, step_hooks: Sequence[Callable[[callbacks.StepInfo], object]] = ()) -> None:
-    """Entry point for the training loop.
+def _run_grug_local(
+    config: GrugRunConfig, *, step_hooks: Sequence[Callable[[callbacks.StepInfo], object]] = ()
+) -> TrainOutcome:
+    """Entry point for the training loop; returns how the run stopped (finished, or saved at a preemption).
 
     ``step_hooks`` run after every step alongside the logging hooks, for example to collect step durations.
     """
@@ -1385,7 +1426,7 @@ def _run_grug_local(config: GrugRunConfig, *, step_hooks: Sequence[Callable[[cal
             # The eval hooks read the model; the profiler's window must start and stop between steps.
             return (eval_interval is not None and (step + 1) % eval_interval == 0) or step in profile_bounds
 
-        _train_loop(
+        _, outcome = _train_loop(
             train_step,
             state,
             iterator,
@@ -1400,6 +1441,7 @@ def _run_grug_local(config: GrugRunConfig, *, step_hooks: Sequence[Callable[[cal
         )
 
     levanter.tracker.current_tracker().finish()
+    return outcome
 
 
 def run_grug(config: GrugRunConfig) -> None:

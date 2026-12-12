@@ -74,6 +74,7 @@ class LoopRun:
     checkpoints: list[tuple[int, bool, float]] | None
     dispatched: int
     error: str | None
+    outcome: train.TrainOutcome | None = None
 
 
 class RecordingCheckpointer:
@@ -81,15 +82,20 @@ class RecordingCheckpointer:
 
     def __init__(self):
         self.saved = []
+        self.requests = []
+        self.waits = 0
 
     def on_step(self, *, tree, step, force=False):
         self.saved.append((step, force, float(jnp.sum(tree.params.token_embed))))
+
+    def request_checkpoint(self, retention):
+        self.requests.append(retention)
 
     def save_final_checkpoint(self, *, tree, step):
         self.on_step(tree=tree, step=step, force=True)
 
     def wait_until_finished(self):
-        pass
+        self.waits += 1
 
 
 def _batches(nan_at_step=None):
@@ -135,9 +141,9 @@ def _run_loop(trainer, *, nan_at_step=None, checkpoint=True, checkpointer=None):
     )
     if checkpointer is None and checkpoint:
         checkpointer = RecordingCheckpointer()
-    state, error = None, None
+    state, outcome, error = None, None, None
     try:
-        state = train._train_loop(
+        state, outcome = train._train_loop(
             counting_step,
             initial(),
             LoadingTimeTrackerIterator(_batches(nan_at_step)),
@@ -158,6 +164,7 @@ def _run_loop(trainer, *, nan_at_step=None, checkpoint=True, checkpointer=None):
         checkpoints=getattr(checkpointer, "saved", None),
         dispatched=len(dispatched),
         error=error,
+        outcome=outcome,
     )
 
 
@@ -195,6 +202,78 @@ def test_nonfinite_loss_raises_one_step_late_and_is_never_checkpointed(trainer):
     # With one, step 2 is checked before its state can be saved: no state after the non-finite step is saved.
     assert checked.checkpoints is not None and [s for s, *_ in checked.checkpoints] == [1, 2]
     assert checked.dispatched == 3
+
+
+def _preempt_at(monkeypatch, sync_step):
+    """Make the preemption sync point fire at ``sync_step``, recording the steps the loop asked about."""
+    asked = []
+
+    def reached(step):
+        asked.append(step)
+        return step == sync_step
+
+    monkeypatch.setattr(train.multihost_utils, "reached_preemption_sync_point", reached)
+    return asked
+
+
+@pytest.mark.parametrize("sync_step", [1, 2])
+def test_preemption_saves_a_temporary_checkpoint_and_stops(trainer, monkeypatch, sync_step):
+    asked = _preempt_at(monkeypatch, sync_step)
+    checkpointer = RecordingCheckpointer()
+    run = _run_loop(trainer, checkpointer=checkpointer)
+
+    assert run.error is None
+    assert run.outcome == train.TrainOutcome(sync_step, preempted=True)
+    assert asked == list(range(1, sync_step + 1))
+    assert run.dispatched == sync_step
+    assert int(run.state.step) == sync_step
+    # Every dispatched step was hooked, the pending one included; no forced hook after a preemption.
+    assert [(s, force) for s, _, force in run.hooks] == [(s, False) for s in range(sync_step)]
+    # The step's own on_step, then the temporary save request at the same step; no forced final save.
+    assert [(s, force) for s, force, _ in checkpointer.saved] == [(s, False) for s in range(1, sync_step + 1)] + [
+        (sync_step, False)
+    ]
+    assert checkpointer.requests == [train.CheckpointRetention.TEMPORARY]
+    assert checkpointer.waits == 1
+
+
+def test_preemption_save_is_temporary_and_written(trainer, monkeypatch, tmp_path):
+    """With Levanter's checkpointer the save at the sync point is a complete temporary checkpoint."""
+    _preempt_at(monkeypatch, 2)
+    checkpointer = Checkpointer(tmp_path, save_interval=None, step_policies=[])
+    run = _run_loop(trainer, checkpointer=checkpointer)
+
+    assert run.outcome == train.TrainOutcome(2, preempted=True)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["step-2"]
+    metadata = json.loads((tmp_path / "step-2" / "metadata.json").read_text())
+    assert metadata["step"] == 2 and metadata["is_temporary"] is True
+
+
+def test_preemption_at_a_step_policy_save_keeps_that_save(trainer, monkeypatch, tmp_path):
+    """A sync point at a step the policy already saved for good writes nothing more."""
+    _preempt_at(monkeypatch, 2)
+    checkpointer = Checkpointer(tmp_path, save_interval=None, step_policies=[CheckpointInterval(every=2)])
+    run = _run_loop(trainer, checkpointer=checkpointer)
+
+    assert run.outcome == train.TrainOutcome(2, preempted=True)
+    metadata = json.loads((tmp_path / "step-2" / "metadata.json").read_text())
+    assert metadata["is_temporary"] is False
+
+
+def test_no_preemption_finishes_and_checks_every_step_but_the_last(trainer, monkeypatch):
+    asked = _preempt_at(monkeypatch, None)
+    run = _run_loop(trainer)
+
+    assert run.outcome == train.TrainOutcome(NUM_STEPS, preempted=False)
+    assert asked == list(range(1, NUM_STEPS))
+
+
+def test_no_checkpointer_ignores_the_preemption_sync_point(trainer, monkeypatch):
+    asked = _preempt_at(monkeypatch, 1)
+    run = _run_loop(trainer, checkpoint=False)
+
+    assert run.outcome == train.TrainOutcome(NUM_STEPS, preempted=False)
+    assert asked == []
 
 
 @pytest.mark.parametrize(("every", "saved_steps"), [(2, [2, 4]), (3, [3, 4])])

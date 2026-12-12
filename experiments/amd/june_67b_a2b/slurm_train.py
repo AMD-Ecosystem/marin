@@ -33,6 +33,12 @@ bitwise).
 ``--muonh-expert-ns-fold-linear`` computes the expert Newton-Schulz update ``a*X + B@X`` as ``(B + a*I)@X`` (no f32
 pass over ``X`` per iteration; not bitwise, off by default).
 
+Stopping before a time limit: with ``--checkpoint-dir``, a SIGTERM to any process (JAX's preemption notifier, armed by
+``jax.distributed``) makes every process stop at the same step, save a temporary checkpoint there, wait until it is
+written and exit 0. Process 0 then writes ``<checkpoint-dir>/<run-id>/status.json``: ``{"state": "preempted", "step":
+N}``, or ``"finished"`` at the end of training. A run started again resumes from the save; one started after the end
+(the latest checkpoint is at the last step) writes ``finished`` and exits 0 before restoring anything.
+
 Example, two 8-GPU nodes, one srun process per node, 1B tokens::
 
     srun --nodes 2 --ntasks-per-node 1 python experiments/amd/june_67b_a2b/slurm_train.py \\
@@ -49,6 +55,7 @@ import dataclasses
 import json
 import logging
 import math
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -56,7 +63,7 @@ import jax
 import numpy as np
 from fray.cluster import ResourceConfig
 from levanter.callbacks import StepInfo
-from levanter.checkpoint import CheckpointerConfig
+from levanter.checkpoint import CheckpointerConfig, discover_latest_checkpoint, load_checkpoint_metadata
 from levanter.data.text.datasets import DatasetComponent, LmDataConfig
 from levanter.data.text.formats import TextLmDatasetFormat
 from levanter.optim.config import AdamConfig, OptimizerConfig
@@ -66,6 +73,7 @@ from levanter.tokenizers import MarinTokenizer
 from levanter.tracker import TrackerConfig
 from levanter.tracker.json_logger import JsonLoggerConfig
 from levanter.tracker.wandb import WandbConfig
+from levanter.utils.jax_utils import multihost_broadcast_sync
 from rigging.log_setup import configure_logging
 
 from experiments.amd.june_67b_a2b.model import W13_PARAM_ENV, w13_model_axis_check, w13_param
@@ -82,7 +90,7 @@ from experiments.amd.june_67b_a2b.run_config import (
     shared_run_id,
     step_eval_sequences,
 )
-from experiments.amd.june_67b_a2b.train import GrugRunConfig, _run_grug_local
+from experiments.amd.june_67b_a2b.train import GrugRunConfig, TrainOutcome, _run_grug_local
 from experiments.june_tpu_67b_a2b.moe.heuristic_muonh import MoeMuonHHeuristic
 from experiments.june_tpu_67b_a2b.moe.synthetic_benchmark import log_model_flops, report_memory
 from experiments.june_tpu_67b_a2b.moe.train import _compute_flops
@@ -102,6 +110,9 @@ JUNE_MIN_LR_RATIO = 0.05
 JUNE_Z_LOSS_WEIGHT = 1e-4
 ADAMW_MIN_LR_RATIO = 0.1
 DEFAULT_WARMUP = 0.01
+# Next to the checkpoints, under <checkpoint-dir>/<run-id>: how the last process of this run stopped, for the launcher
+# (spurix) to tell a stop for a preemption, which more jobs resume, from the end of training.
+STATUS_FILENAME = "status.json"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -452,6 +463,35 @@ class LastLoss:
         self.step, self.loss = info.step, info.loss
 
 
+def latest_checkpoint_step(config: GrugRunConfig) -> int | None:
+    """The step of the run's latest complete checkpoint, the one a restore would load, as process 0 sees it."""
+    trainer = config.trainer.trainer
+    assert trainer.id is not None
+    step = None
+    if jax.process_index() == 0:
+        latest = discover_latest_checkpoint(*trainer.checkpoint_search_paths(trainer.id))
+        step = None if latest is None else int(load_checkpoint_metadata(latest)["step"])
+    return multihost_broadcast_sync(step)
+
+
+def run_dir(config: GrugRunConfig) -> Path:
+    trainer = config.trainer.trainer
+    assert trainer.id is not None
+    return Path(trainer.checkpointer.expanded_path(trainer.id))
+
+
+def write_status(directory: Path, outcome: TrainOutcome) -> None:
+    """Write ``{"state": "preempted" | "finished", "step": N}`` to ``directory/status.json`` atomically (process 0)."""
+    if jax.process_index() != 0:
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    status = {"state": "preempted" if outcome.preempted else "finished", "step": outcome.step}
+    temporary = directory / f".{STATUS_FILENAME}.tmp"
+    temporary.write_text(json.dumps(status) + "\n")
+    os.replace(temporary, directory / STATUS_FILENAME)
+    logger.info("status: %s (%s)", status, directory / STATUS_FILENAME)
+
+
 def main() -> None:
     args = parse_args()
     # The training loop sets up logging only once it starts; without this, the lines logged before it are dropped.
@@ -459,6 +499,14 @@ def main() -> None:
     initialize_distributed(args)
     config = build_run_config(args)
     model, trainer = config.model, config.trainer.trainer
+    checkpointing = args.checkpoint_dir is not None
+    if checkpointing:
+        # A job of a chain that starts once training is done: stop before building or restoring anything.
+        done = latest_checkpoint_step(config)
+        if done is not None and done >= trainer.num_train_steps:
+            logger.info("the latest checkpoint is at step %d of %d: training is finished", done, trainer.num_train_steps)
+            write_status(run_dir(config), TrainOutcome(done, preempted=False))
+            return
     batch_size = trainer.train_batch_size
     flops_per_example, flops_summary = _compute_flops(model_config=model)
     log_run_config(args, model, trainer, batch_size, flops_per_example)
@@ -474,12 +522,18 @@ def main() -> None:
             )
     step_times = StepTimes(config.eval, trainer.num_train_steps)
     last = LastLoss()
-    _run_grug_local(config, step_hooks=[step_times, last])
+    outcome = _run_grug_local(config, step_hooks=[step_times, last])
     step_times.log_summary(batch_size, model.max_seq_len, flops_per_example)
     if last.step is not None and jax.process_index() == 0:
         tokens = (last.step + 1) * batch_size * model.max_seq_len
         logger.info("trained steps %d-%d: %d tokens, final loss %.4f", last.first_step, last.step, tokens, last.loss)
     report_memory()
+    if outcome.preempted:
+        logger.info("saved step %d for preemption; resume to continue", outcome.step)
+    else:
+        logger.info("training finished at step %d", outcome.step)
+    if checkpointing:
+        write_status(run_dir(config), outcome)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,9 @@
 split for the step eval, and the data path on four CPU devices."""
 
 import dataclasses
+import datetime
 import json
+import sys
 
 import haliax as hax
 import jax
@@ -24,6 +26,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
 from experiments.amd.june_67b_a2b import model, slurm_train, synthetic_benchmark
+from experiments.amd.june_67b_a2b.train import TrainOutcome
 from experiments.june_tpu_67b_a2b.moe.optimizer import GrugMoeMuonHConfig
 from experiments.june_tpu_67b_a2b.moe.train import GrugEvalConfig, build_train_dataset, build_train_loader
 
@@ -302,3 +305,59 @@ def test_loader_yields_sharded_whole_windows_without_repeats(tmp_path, seq_len, 
         held = data.validation_sets(hax.Axis("position", seq_len))[slurm_train.TRAIN_COMPONENT].as_sync_dataset()
         held = {int(held[i].tokens.array[0]) // seq_len for i in range(len(held))}
         assert len(held) == held_out and not held & set(windows), "eval windows overlap training windows"
+
+
+def _status_run(tmp_path, monkeypatch, outcome):
+    """main() on a 6-step budget with --checkpoint-dir, the training loop replaced by one that returns ``outcome``
+    (None: the loop must not run). Returns the run's checkpoint directory and the loop's calls."""
+    argv = train_argv(tmp_path, 8 * 4096, *SMALL_STEP, "--train-tokens", str(6 * 4096), "--optimizer", "muonh")
+    argv += ["--checkpoint-dir", str(tmp_path / "ckpt"), "--run-id", "study-p0", "--log-dir", str(tmp_path / "logs")]
+    calls = []
+
+    def fake_run(config, *, step_hooks):
+        calls.append(config.trainer.trainer.num_train_steps)
+        assert outcome is not None, "training ran although it was finished"
+        return outcome
+
+    monkeypatch.setattr(slurm_train, "_run_grug_local", fake_run)
+    monkeypatch.setattr(sys, "argv", ["slurm_train.py", *argv])
+    slurm_train.main()
+    return tmp_path / "ckpt" / "study-p0", calls
+
+
+def _write_checkpoint_metadata(path, step: int) -> None:
+    path.mkdir(parents=True)
+    (path / "metadata.json").write_text(
+        json.dumps({"step": step, "timestamp": datetime.datetime.now().isoformat(), "is_temporary": False})
+    )
+
+
+@pytest.mark.parametrize(("preempted", "state"), [(True, "preempted"), (False, "finished")])
+def test_main_writes_the_status_of_the_run(tmp_path, monkeypatch, preempted, state):
+    step = 3 if preempted else 6
+    run_dir, calls = _status_run(tmp_path, monkeypatch, TrainOutcome(step, preempted=preempted))
+
+    assert calls == [6]
+    assert json.loads((run_dir / slurm_train.STATUS_FILENAME).read_text()) == {"state": state, "step": step}
+    assert sorted(p.name for p in run_dir.iterdir()) == [slurm_train.STATUS_FILENAME]
+
+
+def test_main_exits_before_training_once_the_last_step_is_saved(tmp_path, monkeypatch):
+    run_dir = tmp_path / "ckpt" / "study-p0"
+    _write_checkpoint_metadata(run_dir / "step-6", 6)
+
+    _, calls = _status_run(tmp_path, monkeypatch, None)
+
+    assert calls == []
+    assert json.loads((run_dir / slurm_train.STATUS_FILENAME).read_text()) == {"state": "finished", "step": 6}
+
+
+def test_main_resumes_a_run_saved_before_the_last_step(tmp_path, monkeypatch):
+    run_dir = tmp_path / "ckpt" / "study-p0"
+    _write_checkpoint_metadata(run_dir / "step-4", 4)
+    (run_dir / slurm_train.STATUS_FILENAME).write_text(json.dumps({"state": "preempted", "step": 4}))
+
+    _, calls = _status_run(tmp_path, monkeypatch, TrainOutcome(6, preempted=False))
+
+    assert calls == [6]
+    assert json.loads((run_dir / slurm_train.STATUS_FILENAME).read_text()) == {"state": "finished", "step": 6}
