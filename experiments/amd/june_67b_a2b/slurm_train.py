@@ -34,10 +34,12 @@ bitwise).
 pass over ``X`` per iteration; not bitwise, off by default).
 
 Stopping before a time limit: with ``--checkpoint-dir``, a SIGTERM to any process (JAX's preemption notifier, armed by
-``jax.distributed``) makes every process stop at the same step, save a temporary checkpoint there, wait until it is
-written and exit 0. Process 0 then writes ``<checkpoint-dir>/<run-id>/status.json``: ``{"state": "preempted", "step":
-N}``, or ``"finished"`` at the end of training. A run started again resumes from the save; one started after the end
-(the latest checkpoint is at the last step) writes ``finished`` and exits 0 before restoring anything.
+``jax.distributed``) makes every process stop at the same step, save a checkpoint there (temporary, or permanent with
+``--preemption-save permanent``), wait until it is written and exit 0. Process 0 then writes
+``<checkpoint-dir>/<run-id>/status.json``: ``{"state": "preempted", "step": N}``, or ``"finished"`` at the end of
+training; it removes a status left by an earlier job when training starts. A run started again resumes from the save;
+one started after the end (the latest checkpoint is at the last step) writes ``finished`` and exits 0 before restoring
+anything.
 
 Example, two 8-GPU nodes, one srun process per node, 1B tokens::
 
@@ -63,7 +65,12 @@ import jax
 import numpy as np
 from fray.cluster import ResourceConfig
 from levanter.callbacks import StepInfo
-from levanter.checkpoint import CheckpointerConfig, discover_latest_checkpoint, load_checkpoint_metadata
+from levanter.checkpoint import (
+    CheckpointerConfig,
+    CheckpointRetention,
+    discover_latest_checkpoint,
+    load_checkpoint_metadata,
+)
 from levanter.data.text.datasets import DatasetComponent, LmDataConfig
 from levanter.data.text.formats import TextLmDatasetFormat
 from levanter.optim.config import AdamConfig, OptimizerConfig
@@ -178,6 +185,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--checkpoint-minutes", type=float, default=60.0, help="Minutes between temporary checkpoints (one kept)."
     )
     ckpt.add_argument("--checkpoint-every", type=int, help="Also keep a permanent checkpoint every this many steps.")
+    ckpt.add_argument(
+        "--preemption-save",
+        choices=tuple(CheckpointRetention),
+        default=CheckpointRetention.TEMPORARY,
+        help="Retention of the checkpoint saved when a SIGTERM stops the run: temporary (the next save replaces it) "
+        "or permanent (kept; for example one per job of a chain).",
+    )
     ckpt.add_argument(
         "--checkpoint-staged-host-gib",
         type=float,
@@ -437,6 +451,7 @@ def build_run_config(args: argparse.Namespace) -> GrugRunConfig:
     # MARIN_W13_PARAM fuses only the compute layout: every optimizer and the checkpoints see the split gate/up leaves.
     # A model axis would shard the fused 2I dimension, which it does not support.
     w13_model_axis_check(grug_trainer.model_axis_size)
+    grug_trainer = dataclasses.replace(grug_trainer, preemption_retention=CheckpointRetention(args.preemption_save))
     return GrugRunConfig(
         model=model,
         data=data,
@@ -492,6 +507,16 @@ def write_status(directory: Path, outcome: TrainOutcome) -> None:
     logger.info("status: %s (%s)", status, directory / STATUS_FILENAME)
 
 
+def remove_status(directory: Path) -> None:
+    """Remove the status an earlier job left in ``directory`` (process 0), so none is read while this one trains."""
+    if jax.process_index() != 0:
+        return
+    status = directory / STATUS_FILENAME
+    if status.exists():
+        logger.info("removing the status of an earlier job: %s", status.read_text().strip())
+        status.unlink()
+
+
 def main() -> None:
     args = parse_args()
     # The training loop sets up logging only once it starts; without this, the lines logged before it are dropped.
@@ -507,6 +532,7 @@ def main() -> None:
             logger.info("the latest checkpoint is at step %d of %d: training is finished", done, trainer.num_train_steps)
             write_status(run_dir(config), TrainOutcome(done, preempted=False))
             return
+        remove_status(run_dir(config))
     batch_size = trainer.train_batch_size
     flops_per_example, flops_summary = _compute_flops(model_config=model)
     log_run_config(args, model, trainer, batch_size, flops_per_example)

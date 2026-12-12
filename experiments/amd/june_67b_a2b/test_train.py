@@ -8,11 +8,16 @@ import collections
 import concurrent.futures
 import contextlib
 import dataclasses
+import datetime
 import json
+import logging
 import os
 import re
+import socket
 import subprocess
 import sys
+import textwrap
+import threading
 
 import equinox as eqx
 import jax
@@ -23,7 +28,13 @@ import optax
 import pytest
 from jax.sharding import PartitionSpec as P
 from levanter.callbacks.state_adapter import StateCallbackRunner
-from levanter.checkpoint import Checkpointer, CheckpointInterval, load_checkpoint, save_checkpoint
+from levanter.checkpoint import (
+    Checkpointer,
+    CheckpointInterval,
+    CheckpointRetention,
+    load_checkpoint,
+    save_checkpoint,
+)
 from levanter.grug._moe import flydsl_expert
 from levanter.grug.attention import AttentionMask
 from levanter.grug.grug_moe import MOE_DROPPED_ASSIGNMENTS_METRIC, MOE_SKIPPED_PADDING_ASSIGNMENTS_METRIC
@@ -77,6 +88,16 @@ class LoopRun:
     outcome: train.TrainOutcome | None = None
 
 
+class RecordingManager:
+    """The checkpointer's write manager: counts the waits for the writes and their commits."""
+
+    def __init__(self):
+        self.waits = 0
+
+    def wait_until_finished(self):
+        self.waits += 1
+
+
 class RecordingCheckpointer:
     """What a checkpointer reads: the step it is given and the state, which must still be live."""
 
@@ -84,6 +105,7 @@ class RecordingCheckpointer:
         self.saved = []
         self.requests = []
         self.waits = 0
+        self._manager = RecordingManager()
 
     def on_step(self, *, tree, step, force=False):
         self.saved.append((step, force, float(jnp.sum(tree.params.token_embed))))
@@ -98,19 +120,18 @@ class RecordingCheckpointer:
         self.waits += 1
 
 
-def _batches(nan_at_step=None):
+def _batches(nan_at_step=None, num_steps=NUM_STEPS):
     tokens = np.asarray(jax.random.randint(jax.random.key(1), (4, CONFIG.max_seq_len), 0, CONFIG.vocab_size))
-    for step in range(NUM_STEPS):
+    for step in range(num_steps):
         weight = np.ones(tokens.shape, np.float32)
         if step == nan_at_step:
             weight[0, 0] = np.nan
         yield Batch(np.roll(tokens, step, axis=0), weight, None)
 
 
-@pytest.fixture(scope="module")
-def trainer():
-    """One compiled train step and the initial state, on four CPU devices."""
-    optimizer = AdamConfig(learning_rate=1e-2, warmup=0.0).build(NUM_STEPS)
+@contextlib.contextmanager
+def _compiled_trainer(num_steps=NUM_STEPS):
+    optimizer = AdamConfig(learning_rate=1e-2, warmup=0.0).build(num_steps)
     with use_test_devices(4), jax.set_mesh(compact_grug_mesh(expert_axis_size=2)):
         step = train._make_train_step(optimizer, POLICY, z_loss_weight=0.0, ema_beta=None, microbatches=1, zero1=False)
         init = jax.jit(
@@ -119,7 +140,22 @@ def trainer():
         yield step, lambda: init(jax.random.key(0))
 
 
-def _run_loop(trainer, *, nan_at_step=None, checkpoint=True, checkpointer=None):
+@pytest.fixture(scope="module")
+def trainer():
+    """One compiled train step and the initial state, on four CPU devices."""
+    with _compiled_trainer() as compiled:
+        yield compiled
+
+
+def _run_loop(
+    trainer,
+    *,
+    nan_at_step=None,
+    checkpoint=True,
+    checkpointer=None,
+    num_steps=NUM_STEPS,
+    preemption_retention=CheckpointRetention.TEMPORARY,
+):
     train_step, initial = trainer
     dispatched = []
 
@@ -146,14 +182,15 @@ def _run_loop(trainer, *, nan_at_step=None, checkpoint=True, checkpointer=None):
         state, outcome = train._train_loop(
             counting_step,
             initial(),
-            LoadingTimeTrackerIterator(_batches(nan_at_step)),
-            num_train_steps=NUM_STEPS,
+            LoadingTimeTrackerIterator(_batches(nan_at_step, num_steps)),
+            num_train_steps=num_steps,
             state_callbacks=runner,
             checkpointer=checkpointer,
             watch_interval=0,
             step_timeout=None,
             diagnose_numerics=False,
             hooks_read_state=lambda step: (step + 1) % 2 == 0,
+            preemption_retention=preemption_retention,
         )
     except FloatingPointError as e:
         error = str(e)
@@ -234,7 +271,9 @@ def test_preemption_saves_a_temporary_checkpoint_and_stops(trainer, monkeypatch,
         (sync_step, False)
     ]
     assert checkpointer.requests == [train.CheckpointRetention.TEMPORARY]
-    assert checkpointer.waits == 1
+    # Waits for the write and its commit only, not for the pruning that Checkpointer.wait_until_finished awaits.
+    assert checkpointer._manager.waits == 1
+    assert checkpointer.waits == 0
 
 
 def test_preemption_save_is_temporary_and_written(trainer, monkeypatch, tmp_path):
@@ -247,6 +286,46 @@ def test_preemption_save_is_temporary_and_written(trainer, monkeypatch, tmp_path
     assert sorted(p.name for p in tmp_path.iterdir()) == ["step-2"]
     metadata = json.loads((tmp_path / "step-2" / "metadata.json").read_text())
     assert metadata["step"] == 2 and metadata["is_temporary"] is True
+
+
+@pytest.mark.parametrize("time_saves", [False, True])
+def test_permanent_preemption_save_is_kept(trainer, monkeypatch, tmp_path, time_saves):
+    """``preemption_retention`` permanent keeps the save at the sync point, promoting a time-based save of that step."""
+    _preempt_at(monkeypatch, 2)
+    interval = datetime.timedelta(microseconds=1) if time_saves else None
+    checkpointer = Checkpointer(tmp_path, save_interval=interval, step_policies=[])
+    run = _run_loop(trainer, checkpointer=checkpointer, preemption_retention=CheckpointRetention.PERMANENT)
+    checkpointer.wait_until_finished()
+
+    assert run.outcome == train.TrainOutcome(2, preempted=True)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["step-2"]
+    metadata = json.loads((tmp_path / "step-2" / "metadata.json").read_text())
+    assert metadata["step"] == 2 and metadata["is_temporary"] is False
+
+
+def test_preemption_save_does_not_wait_for_pruning(trainer, monkeypatch, tmp_path):
+    """The loop returns once the save is committed, while process 0 still deletes the checkpoint it replaces."""
+    _preempt_at(monkeypatch, 2)
+    deleting, release = threading.Event(), threading.Event()
+    delete = Checkpointer._do_rm_checkpoint
+
+    def held_delete(self, path):
+        deleting.set()
+        release.wait(30)
+        delete(self, path)
+
+    monkeypatch.setattr(Checkpointer, "_do_rm_checkpoint", held_delete)
+    # A temporary save at every step: step 2's save prunes step 1's.
+    checkpointer = Checkpointer(tmp_path, save_interval=datetime.timedelta(microseconds=1), step_policies=[])
+    run = _run_loop(trainer, checkpointer=checkpointer)
+
+    assert run.outcome == train.TrainOutcome(2, preempted=True)
+    # The deletion of step 1 is queued (or started) and held, so its checkpoint is still whole.
+    assert deleting.wait(30) and (tmp_path / "step-1" / "metadata.json").exists()
+    assert json.loads((tmp_path / "step-2" / "metadata.json").read_text())["is_temporary"] is True
+    release.set()
+    checkpointer.wait_until_finished()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["step-2"]
 
 
 def test_preemption_at_a_step_policy_save_keeps_that_save(trainer, monkeypatch, tmp_path):
@@ -268,12 +347,65 @@ def test_no_preemption_finishes_and_checks_every_step_but_the_last(trainer, monk
     assert asked == list(range(1, NUM_STEPS))
 
 
-def test_no_checkpointer_ignores_the_preemption_sync_point(trainer, monkeypatch):
+def test_no_checkpointer_warns_at_the_preemption_sync_point_and_trains_on(trainer, monkeypatch, caplog):
     asked = _preempt_at(monkeypatch, 1)
-    run = _run_loop(trainer, checkpoint=False)
+    with caplog.at_level(logging.WARNING, logger=train.logger.name):
+        run = _run_loop(trainer, checkpoint=False)
 
     assert run.outcome == train.TrainOutcome(NUM_STEPS, preempted=False)
-    assert asked == []
+    assert asked == list(range(1, NUM_STEPS))
+    assert [r.getMessage() for r in caplog.records if "preemption sync point" in r.getMessage()] == [
+        "preemption sync point at step 1 (SIGTERM): no checkpointer (--checkpoint-dir), training on until the job "
+        "is killed"
+    ]
+
+
+# Run in a fresh process: jax.distributed (which arms JAX's SIGTERM notifier) must start before any backend.
+_SIGTERM_RUN = """
+import json, os, signal, sys
+import jax
+jax.distributed.initialize(f"localhost:{sys.argv[1]}", num_processes=1, process_id=0)
+from levanter.checkpoint import Checkpointer
+from experiments.amd.june_67b_a2b import test_train as t
+
+steps = int(sys.argv[3])
+with t._compiled_trainer(steps) as (step, init):
+    dispatched = 0
+
+    def step_then_sigterm(state, batch, *, compute_watch):
+        global dispatched
+        dispatched += 1
+        if dispatched == 3:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return step(state, batch, compute_watch=compute_watch)
+
+    checkpointer = Checkpointer(sys.argv[2], save_interval=None, step_policies=[])
+    run = t._run_loop((step_then_sigterm, init), checkpointer=checkpointer, num_steps=steps)
+print(json.dumps({"step": run.outcome.step, "preempted": run.outcome.preempted, "error": run.error}))
+"""
+
+
+@pytest.mark.timeout(300)
+def test_sigterm_stops_the_loop_at_a_preemption_sync_point(tmp_path):
+    """A real SIGTERM, through JAX's preemption notifier, stops the loop at a sync point with a temporary save."""
+    with socket.socket() as s:
+        s.bind(("localhost", 0))
+        port = s.getsockname()[1]
+    steps = 500
+    env = os.environ | {"JAX_PLATFORMS": "cpu", "XLA_FLAGS": "--xla_force_host_platform_device_count=4"}
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(_SIGTERM_RUN), str(port), str(tmp_path), str(steps)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    assert outcome["preempted"] and outcome["error"] is None
+    assert 3 <= outcome["step"] < steps
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"step-{outcome['step']}"]
+    metadata = json.loads((tmp_path / f"step-{outcome['step']}" / "metadata.json").read_text())
+    assert metadata["is_temporary"] is True
 
 
 @pytest.mark.parametrize(("every", "saved_steps"), [(2, [2, 4]), (3, [3, 4])])

@@ -135,6 +135,9 @@ class GrugTrainerConfig:
     """False skips the checkpointer entirely, including the forced final save; for benchmarks."""
     step_timeout: float | None = None
     """Seconds after which a train step counts as hung (June's ``step_timeout``); None disables it."""
+    preemption_retention: CheckpointRetention = CheckpointRetention.TEMPORARY
+    """Retention of the checkpoint saved at a preemption sync point: temporary (the next save's retention replaces it)
+    or permanent (kept, for example one per job of a chain)."""
     sft_weights_only_init: bool = False
     """June's SFT/RL init (marin #650): without a checkpoint of its own, load only the weights from
     ``TrainerConfig.initialize_from``."""
@@ -1062,13 +1065,23 @@ class TrainOutcome:
     preempted: bool
 
 
-def _save_for_preemption(checkpointer: Checkpointer, state: GrugTrainState, step: int) -> None:
-    """Save ``state`` at ``step`` as a temporary checkpoint (the next save's retention replaces it), unless the step
-    policy already saved this step, and wait until the write has finished."""
+def _save_for_preemption(
+    checkpointer: Checkpointer, state: GrugTrainState, step: int, retention: CheckpointRetention
+) -> None:
+    """Save ``state`` at ``step`` with ``retention`` and wait until the write and its metadata are committed.
+
+    A temporary save is skipped when the step policy already saved this step; a permanent one is skipped when this
+    step is already saved for good, and promotes a temporary save of it. Neither waits for the deletion of checkpoints
+    that retention prunes: process 0 deletes them in the background, and a deletion cut short by the exit is safe
+    (the metadata goes first), while waiting could run past the job's hard stop."""
+    if retention == CheckpointRetention.PERMANENT:
+        checkpointer.save_final_checkpoint(tree=_checkpointed(state), step=step)
+        return
     checkpointer.request_checkpoint(CheckpointRetention.TEMPORARY)
     # A no-op when on_step already saved this step; the wait below still covers that save.
     checkpointer.on_step(tree=_checkpointed(state), step=step)
-    checkpointer.wait_until_finished()
+    # Checkpointer.wait_until_finished would also wait, on process 0, for the pruning of the previous checkpoint.
+    checkpointer._manager.wait_until_finished()
 
 
 def _train_loop(
@@ -1084,15 +1097,17 @@ def _train_loop(
     diagnose_numerics: bool,
     hooks_read_state: Callable[[int], bool],
     step_eval: _LoadedStepEval | None = None,
+    preemption_retention: CheckpointRetention = CheckpointRetention.TEMPORARY,
 ) -> tuple[GrugTrainState, TrainOutcome]:
     """Run ``train_step`` on batches from ``iterator`` up to ``num_train_steps``, then the forced hooks and the
     checkpointer's final save on the final state, which it returns with how the run stopped.
 
     With a checkpointer the loop also stops at a preemption sync point: when a process got SIGTERM (JAX's preemption
     notifier, armed by ``jax.distributed.initialize``), ``reached_preemption_sync_point`` turns True on every process
-    at the same step. The loop then finishes the pending step, saves a temporary checkpoint at that step, waits until
-    it is written, and returns ``preempted`` without the forced hooks and the final save. Without jax.distributed the
-    check is always False.
+    at the same step. The loop then finishes the pending step, saves a checkpoint at that step with
+    ``preemption_retention``, waits until it is committed, and returns ``preempted`` without the forced hooks and the
+    final save. Without a checkpointer the loop only logs a warning at the sync point and trains on. Without
+    jax.distributed the check is always False.
 
     Step N's metrics come to the host in one transfer after step N+1 is dispatched, so the host work runs while the
     devices compute: its loss is checked (``_check_step_numerics``), its hooks run, its metrics are logged. The last
@@ -1215,10 +1230,19 @@ def _train_loop(
                             fetch(pending)
                         finish(pending, None)
                         pending = None
-                    logger.info("preemption sync point at step %d: saving a temporary checkpoint", next_step)
-                    _save_for_preemption(checkpointer, state, next_step)
+                    logger.info(
+                        "preemption sync point at step %d: saving a %s checkpoint", next_step, preemption_retention
+                    )
+                    _save_for_preemption(checkpointer, state, next_step, preemption_retention)
                     preempted = True
                     break
+            elif next_step < num_train_steps and multihost_utils.reached_preemption_sync_point(next_step):
+                # JAX's preemption notifier took the SIGTERM; without a checkpointer there is nothing to save.
+                logger.warning(
+                    "preemption sync point at step %d (SIGTERM): no checkpointer (--checkpoint-dir), training on "
+                    "until the job is killed",
+                    next_step,
+                )
     except BaseException:
         logger.exception("Fatal error in grug training loop; skipping final callbacks/checkpoint to preserve root cause")
         raise
@@ -1438,6 +1462,7 @@ def _run_grug_local(
             diagnose_numerics=config.trainer.diagnose_numerics,
             hooks_read_state=hooks_read_state,
             step_eval=step_eval,
+            preemption_retention=config.trainer.preemption_retention,
         )
 
     levanter.tracker.current_tracker().finish()

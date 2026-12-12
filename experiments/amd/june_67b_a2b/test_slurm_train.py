@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from haliax.partitioning import set_mesh
 from jax.sharding import PartitionSpec as P
+from levanter.checkpoint import CheckpointRetention
 from levanter.grug.sharding import compact_grug_mesh
 from levanter.optim.config import AdamConfig
 from levanter.schedule import BatchSchedule
@@ -307,22 +308,38 @@ def test_loader_yields_sharded_whole_windows_without_repeats(tmp_path, seq_len, 
         assert len(held) == held_out and not held & set(windows), "eval windows overlap training windows"
 
 
-def _status_run(tmp_path, monkeypatch, outcome):
+@dataclasses.dataclass(frozen=True)
+class LoopCall:
+    num_train_steps: int
+    preemption_retention: CheckpointRetention
+    status_at_start: bool
+    """Whether a status file existed when training started."""
+
+
+def _status_run(tmp_path, monkeypatch, outcome, *extra_args):
     """main() on a 6-step budget with --checkpoint-dir, the training loop replaced by one that returns ``outcome``
     (None: the loop must not run). Returns the run's checkpoint directory and the loop's calls."""
     argv = train_argv(tmp_path, 8 * 4096, *SMALL_STEP, "--train-tokens", str(6 * 4096), "--optimizer", "muonh")
     argv += ["--checkpoint-dir", str(tmp_path / "ckpt"), "--run-id", "study-p0", "--log-dir", str(tmp_path / "logs")]
+    argv += extra_args
+    run_dir = tmp_path / "ckpt" / "study-p0"
     calls = []
 
     def fake_run(config, *, step_hooks):
-        calls.append(config.trainer.trainer.num_train_steps)
+        calls.append(
+            LoopCall(
+                config.trainer.trainer.num_train_steps,
+                config.trainer.preemption_retention,
+                (run_dir / slurm_train.STATUS_FILENAME).exists(),
+            )
+        )
         assert outcome is not None, "training ran although it was finished"
         return outcome
 
     monkeypatch.setattr(slurm_train, "_run_grug_local", fake_run)
     monkeypatch.setattr(sys, "argv", ["slurm_train.py", *argv])
     slurm_train.main()
-    return tmp_path / "ckpt" / "study-p0", calls
+    return run_dir, calls
 
 
 def _write_checkpoint_metadata(path, step: int) -> None:
@@ -337,7 +354,7 @@ def test_main_writes_the_status_of_the_run(tmp_path, monkeypatch, preempted, sta
     step = 3 if preempted else 6
     run_dir, calls = _status_run(tmp_path, monkeypatch, TrainOutcome(step, preempted=preempted))
 
-    assert calls == [6]
+    assert calls == [LoopCall(6, CheckpointRetention.TEMPORARY, status_at_start=False)]
     assert json.loads((run_dir / slurm_train.STATUS_FILENAME).read_text()) == {"state": state, "step": step}
     assert sorted(p.name for p in run_dir.iterdir()) == [slurm_train.STATUS_FILENAME]
 
@@ -359,5 +376,12 @@ def test_main_resumes_a_run_saved_before_the_last_step(tmp_path, monkeypatch):
 
     _, calls = _status_run(tmp_path, monkeypatch, TrainOutcome(6, preempted=False))
 
-    assert calls == [6]
+    # The earlier job's status is gone while this one trains.
+    assert calls == [LoopCall(6, CheckpointRetention.TEMPORARY, status_at_start=False)]
     assert json.loads((run_dir / slurm_train.STATUS_FILENAME).read_text()) == {"state": "finished", "step": 6}
+
+
+def test_main_passes_the_preemption_save_retention(tmp_path, monkeypatch):
+    _, calls = _status_run(tmp_path, monkeypatch, TrainOutcome(3, preempted=True), "--preemption-save", "permanent")
+
+    assert calls == [LoopCall(6, CheckpointRetention.PERMANENT, status_at_start=False)]
