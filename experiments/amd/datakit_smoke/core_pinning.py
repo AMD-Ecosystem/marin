@@ -65,8 +65,17 @@ class CorePool:
                 self._cond.notify_all()
 
 
-@functools.cache
+_NODE_POOL_LOCK = threading.Lock()
+
+
 def node_pool() -> CorePool:
+    """The process-wide pool; zephyr workers are threads that reach it at the same moment, so creation is locked."""
+    with _NODE_POOL_LOCK:
+        return _node_pool()
+
+
+@functools.cache
+def _node_pool() -> CorePool:
     return CorePool(l3_domains(os.sched_getaffinity(0)))
 
 

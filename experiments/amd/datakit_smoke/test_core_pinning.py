@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
+from experiments.amd.datakit_smoke import core_pinning
 from experiments.amd.datakit_smoke.core_pinning import CorePool
 
 
@@ -25,3 +27,16 @@ def test_acquire_waits_until_cpus_are_released():
         assert waiter.is_alive()
     waiter.join(5)
     assert len(got) == 1
+
+
+def test_concurrent_first_callers_share_one_node_pool():
+    core_pinning._node_pool.cache_clear()
+    barrier = threading.Barrier(16)
+
+    def first_call():
+        barrier.wait()
+        return core_pinning.node_pool()
+
+    with ThreadPoolExecutor(16) as ex:
+        pools = list(ex.map(lambda _: first_call(), range(16)))
+    assert len({id(p) for p in pools}) == 1
