@@ -16,6 +16,7 @@ Steps run one at a time (``max_concurrent`` 1), so cgroup deltas belong to one s
 """
 
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -33,8 +34,9 @@ from marin.execution.step_spec import StepSpec
 from zephyr import context as zephyr_context
 from zephyr.runners import SubprocessRunner
 
-from experiments.amd.datakit_smoke.core_pinning import PinnedSubprocessRunner
+from experiments.amd.datakit_smoke.core_pinning import EMBED_CPUS_PER_SHARD, PinnedSubprocessRunner
 from experiments.datakit.cluster.quality.fast_transformer import score as quality_score
+from experiments.datakit.embeddings.luxical import pipeline as embed_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +244,7 @@ def patch_step_runner(recorder: Recorder) -> None:
 def patch_default_runner_to_subprocess() -> None:
     """Stages that leave the runner unset get ``SubprocessRunner`` instead of ``LocalClient``'s ``InlineRunner``.
 
-    Explicit ``InlineRunner`` stages (embed, assign, centroid sample) keep their per-process model caches.
+    Explicit ``InlineRunner`` stages (assign, centroid sample) keep their per-process model caches.
     """
     zephyr_context._default_stage_runner_factory_for = lambda client: SubprocessRunner
 
@@ -252,8 +254,16 @@ def patch_quality_runner_to_pinned() -> None:
     quality_score.InlineRunner = PinnedSubprocessRunner
 
 
+def patch_embed_runner_to_pinned() -> None:
+    """The embed step embeds each shard in its own process pinned to one L3 domain (:mod:`.core_pinning`)."""
+    embed_pipeline.InlineRunner = functools.partial(PinnedSubprocessRunner, cpus=EMBED_CPUS_PER_SHARD)
+
+
 def patch_subprocess_runner(recorder: Recorder) -> None:
-    """Shard children get ``RAYON_NUM_THREADS`` from the task's CPU request and run through ``task_probe``."""
+    """Shard children run through ``task_probe`` and get ``RAYON_NUM_THREADS`` from the task's CPU request.
+
+    A runner that set ``RAYON_NUM_THREADS`` itself (a pinned one) keeps its value.
+    """
     original_execute = SubprocessRunner.execute
     original_child = SubprocessRunner._child_returncode
 
@@ -264,6 +274,7 @@ def patch_subprocess_runner(recorder: Recorder) -> None:
     def child_returncode(self, command, child_env, execution_id, stage_name):
         task = getattr(self, "_smoke_task", None)
         threads = max(1, round(task.cost.cpu)) if task is not None and task.cost.cpu else 1
+        threads = int(child_env.get("RAYON_NUM_THREADS", threads))
         child_env = {
             **child_env,
             "RAYON_NUM_THREADS": str(threads),

@@ -415,6 +415,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         stage_tokenizer(plan.hf_home)
         metrics.patch_default_runner_to_subprocess()
         metrics.patch_quality_runner_to_pinned()
+        metrics.patch_embed_runner_to_pinned()
         metrics.patch_subprocess_runner(recorder)
         metrics.patch_step_runner(recorder)
         steps, ctx = datakit_steps(plan, args.workers)

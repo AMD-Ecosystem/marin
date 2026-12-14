@@ -1,13 +1,15 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pin each quality-scoring shard process to its own CPUs (C1).
+"""Pin each quality-scoring and embedding shard process to its own CPUs (C1, C4).
 
 XLA's CPU client sizes its thread pool from the process's CPU affinity, and this jaxlib ignores the ``XLA_FLAGS``
 thread limits, so an unpinned scorer spreads its small matmuls over ~17 cores and runs 7-12x below the per-core rate
-(m12-05, 2026-12-14). :class:`PinnedSubprocessRunner` runs each shard in its own process (``SubprocessRunner``) under
-``taskset``, with CPUs taken from one node-wide :class:`CorePool`. The pool hands out CPUs that share an L3 domain and
-spreads processes over the domains: packing 16 scorers into two L3 domains cost 3x per CPU against one per domain.
+(m12-05, 2026-12-14). The Luxical embedder's numba, OpenBLAS and rayon pools likewise take every CPU of the process:
+in the driver it ran 3.2x below the per-core rate. :class:`PinnedSubprocessRunner` runs each shard in its own process
+(``SubprocessRunner``) under ``taskset``, with CPUs taken from one node-wide :class:`CorePool`. The pool hands out CPUs
+that share an L3 domain and spreads processes over the domains: packing 16 scorers into two L3 domains cost 3x per CPU
+against one per domain.
 """
 
 import functools
@@ -21,6 +23,9 @@ from zephyr.runners import SubprocessRunner
 
 SYS_CPU = Path("/sys/devices/system/cpu")
 CPUS_PER_SHARD = 2  # score.WORKER_RESOURCES; 1.5x faster than 1 CPU for 11% more CPU-s (m12-05)
+# Embed sources have few shards (3 for sc2-stackoverflow), so each takes a whole L3 domain's cores to keep the step's
+# wall at the inline driver's; 8 CPUs embed at 90% of the 1-CPU rate (m12-05).
+EMBED_CPUS_PER_SHARD = 8
 
 
 def l3_domains(cpus: set[int]) -> list[list[int]]:
@@ -80,7 +85,10 @@ def _node_pool() -> CorePool:
 
 
 class PinnedSubprocessRunner(SubprocessRunner):
-    """``SubprocessRunner`` whose shard child runs under ``taskset`` on ``cpus`` CPUs of one L3 domain."""
+    """``SubprocessRunner`` whose shard child runs under ``taskset`` on ``cpus`` CPUs of one L3 domain.
+
+    The child's ``RAYON_NUM_THREADS`` is its CPU count.
+    """
 
     def __init__(self, cpus: int = CPUS_PER_SHARD):
         super().__init__()
@@ -89,4 +97,5 @@ class PinnedSubprocessRunner(SubprocessRunner):
     def _child_returncode(self, command, child_env, execution_id, stage_name):
         with node_pool().acquire(self._cpus) as cpus:
             pinned = ["taskset", "-c", ",".join(map(str, cpus)), *command]
+            child_env = {**child_env, "RAYON_NUM_THREADS": str(len(cpus))}
             return super()._child_returncode(pinned, child_env, execution_id, stage_name)
