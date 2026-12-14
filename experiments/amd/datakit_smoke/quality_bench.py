@@ -9,8 +9,8 @@ zephyr workers are threads of the driver, so R0 scored every shard of a source i
 calls. This module measures, on the same tokenize + normalize shards and model dir:
 
 - ``stage``: the step's own pipeline (``score.py`` functions) under the default ``LocalClient``; ``--runner inline`` is
-  how R0 ran it, ``--runner subprocess`` scores each shard in its own process. ``XLA_FLAGS`` from the environment
-  reaches the subprocess children.
+  how R0 ran it, ``--runner subprocess`` scores each shard in its own process, ``pinned1``/``pinned2`` also pin it
+  to 1 or 2 CPUs of one L3 domain (:mod:`.core_pinning`). ``XLA_FLAGS`` from the environment reaches the children.
 - ``forward``: one process scoring preloaded bme windows with ``PooledScorer.score_windows``; vary ``--batch`` and
   restrict cores with ``taskset`` to get the per-core rate. ``--docs`` and ``--skip`` take a slice so several
   processes can split the shards.
@@ -35,6 +35,7 @@ from zephyr.context import ZephyrContext
 from zephyr.dataset import Dataset
 from zephyr.runners import InlineRunner, SubprocessRunner
 
+from experiments.amd.datakit_smoke.core_pinning import PinnedSubprocessRunner
 from experiments.datakit.cluster.quality.fast_transformer.artifact import MODEL_CALIB
 from experiments.datakit.cluster.quality.fast_transformer.score import (
     BATCH_SIZE,
@@ -47,7 +48,12 @@ from experiments.datakit.cluster.quality.fast_transformer.scorer import load_poo
 
 MAX_TOKENS = 512
 SOURCE = "sc2-stackoverflow"
-RUNNERS = {"inline": InlineRunner, "subprocess": SubprocessRunner}
+RUNNERS = {
+    "inline": InlineRunner,
+    "subprocess": SubprocessRunner,
+    "pinned1": functools.partial(PinnedSubprocessRunner, cpus=1),
+    "pinned2": functools.partial(PinnedSubprocessRunner, cpus=2),
+}
 
 
 def cpu_time() -> float:
@@ -64,7 +70,9 @@ def shard_paths(tok_dir: str) -> list[str]:
     return files
 
 
-def report(mode: str, args: argparse.Namespace, docs: int, windows: list[np.ndarray] | None, wall: float, cpu: float, **extra) -> None:
+def report(
+    mode: str, args: argparse.Namespace, docs: int, windows: list[np.ndarray] | None, wall: float, cpu: float, **extra
+) -> None:
     out = {"mode": mode, "docs": docs, "wall": round(wall, 2), "cpu": round(cpu, 2), "cores": round(cpu / wall, 1)}
     if windows is not None:
         real = int(sum(len(w) for w in windows))
@@ -126,7 +134,9 @@ def run_forward(args: argparse.Namespace) -> None:
     start_wall, start_cpu = time.perf_counter(), cpu_time()
     scores = scorer.score_windows(windows, batch_size=args.batch)
     wall, cpu = time.perf_counter() - start_wall, cpu_time() - start_cpu
-    report("forward", args, docs, windows, wall, cpu, score_sum=float(np.sum(scores)), affinity=len(os.sched_getaffinity(0)))
+    report(
+        "forward", args, docs, windows, wall, cpu, score_sum=float(np.sum(scores)), affinity=len(os.sched_getaffinity(0))
+    )
 
 
 def main() -> None:

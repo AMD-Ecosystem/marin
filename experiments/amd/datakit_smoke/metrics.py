@@ -33,6 +33,9 @@ from marin.execution.step_spec import StepSpec
 from zephyr import context as zephyr_context
 from zephyr.runners import SubprocessRunner
 
+from experiments.amd.datakit_smoke.core_pinning import PinnedSubprocessRunner
+from experiments.datakit.cluster.quality.fast_transformer import score as quality_score
+
 logger = logging.getLogger(__name__)
 
 PROBE_MODULE = "experiments.amd.datakit_smoke.task_probe"
@@ -239,9 +242,14 @@ def patch_step_runner(recorder: Recorder) -> None:
 def patch_default_runner_to_subprocess() -> None:
     """Stages that leave the runner unset get ``SubprocessRunner`` instead of ``LocalClient``'s ``InlineRunner``.
 
-    Explicit ``InlineRunner`` stages (embed, quality, assign, centroid sample) keep their per-process model caches.
+    Explicit ``InlineRunner`` stages (embed, assign, centroid sample) keep their per-process model caches.
     """
     zephyr_context._default_stage_runner_factory_for = lambda client: SubprocessRunner
+
+
+def patch_quality_runner_to_pinned() -> None:
+    """The quality step scores each shard in its own CPU-pinned process, not in the driver (:mod:`.core_pinning`)."""
+    quality_score.InlineRunner = PinnedSubprocessRunner
 
 
 def patch_subprocess_runner(recorder: Recorder) -> None:
