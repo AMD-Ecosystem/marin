@@ -190,6 +190,55 @@ def test_loop_runs_the_step_eval_before_the_train_step_on_the_eval_steps(monkeyp
     assert None in timeouts and timeouts[-1] == 60.0
 
 
+@pytest.mark.parametrize(("eval_at_start", "expected"), [(False, [4, 8]), (True, [3, 4, 8])])
+def test_eval_at_start_also_evaluates_the_first_step_of_a_resumed_run(monkeypatch, eval_at_start, expected):
+    # Resumed at step 3 with an eval every 4 of 9 steps: steps 4 and 8, plus step 3 with eval_at_start.
+    num_steps, evaluated = 9, []
+
+    def fake_step(state, batch, *, compute_watch):
+        metrics = {
+            "train/loss": jnp.float32(1.0),
+            train._LOSS_FINITE_KEY: jnp.bool_(True),
+            train._OPTIMIZER_HYPERPARAMS_KEY: {},
+            "train/cross_entropy_loss": jnp.float32(1.0),
+        }
+        return SimpleNamespace(step=state.step + 1, params=state.step + 1, pending_qb_betas=None), metrics, None
+
+    def fake_eval(params, pending_qb_betas, batch):
+        evaluated.append(int(params))
+        return {train.EVAL_CROSS_ENTROPY_SUM_KEY: jnp.float32(1.0), train.EVAL_LOSS_WEIGHT_SUM_KEY: jnp.float32(1.0)}
+
+    monkeypatch.setattr(train.levanter.tracker, "log", lambda metrics, step: None)
+    runner = StateCallbackRunner(
+        step_getter=lambda s: s.step,
+        model_getter=lambda s: None,
+        eval_model_getter=lambda s: None,
+        opt_state_getter=lambda s: None,
+    )
+    step_eval = train._LoadedStepEval(
+        batch="held-out",
+        evaluate=fake_eval,
+        runs_at=lambda step: train.eval_runs_at(step, 4, num_steps),
+        prefix="eval",
+        byte_count=None,
+    )
+    train._train_loop(
+        fake_step,
+        SimpleNamespace(step=jnp.int32(3), params=3, pending_qb_betas=None),
+        LoadingTimeTrackerIterator(iter(range(num_steps))),
+        num_train_steps=num_steps,
+        state_callbacks=runner,
+        checkpointer=None,
+        watch_interval=0,
+        step_timeout=None,
+        diagnose_numerics=False,
+        hooks_read_state=lambda step: False,
+        step_eval=step_eval,
+        eval_at_start=eval_at_start,
+    )
+    assert evaluated == expected
+
+
 @pytest.mark.parametrize(
     ("change", "match"),
     [

@@ -138,6 +138,9 @@ class GrugTrainerConfig:
     preemption_retention: CheckpointRetention = CheckpointRetention.TEMPORARY
     """Retention of the checkpoint saved at a preemption sync point: temporary (the next save's retention replaces it)
     or permanent (kept, for example one per job of a chain)."""
+    eval_at_start: bool = False
+    """Also run the step eval at the first step of every run, including one resumed from a checkpoint, so that its
+    program compiles together with the train step's (a run from step 0 always evaluates there)."""
     sft_weights_only_init: bool = False
     """June's SFT/RL init (marin #650): without a checkpoint of its own, load only the weights from
     ``TrainerConfig.initialize_from``."""
@@ -1098,6 +1101,7 @@ def _train_loop(
     hooks_read_state: Callable[[int], bool],
     step_eval: _LoadedStepEval | None = None,
     preemption_retention: CheckpointRetention = CheckpointRetention.TEMPORARY,
+    eval_at_start: bool = False,
 ) -> tuple[GrugTrainState, TrainOutcome]:
     """Run ``train_step`` on batches from ``iterator`` up to ``num_train_steps``, then the forced hooks and the
     checkpointer's final save on the final state, which it returns with how the run stopped.
@@ -1181,7 +1185,7 @@ def _train_loop(
                 batch = next(iterator)
             step = next_step
             compute_watch = watch_interval > 0 and step % watch_interval == 0
-            is_eval = step_eval is not None and step_eval.runs_at(step)
+            is_eval = step_eval is not None and (step_eval.runs_at(step) or (eval_at_start and step == first_step))
             compiles_eval = is_eval and not eval_compiled
             if compiles_eval and pending is not None:
                 # Charge the eval's compile to its own step rather than to the pending one.
@@ -1463,6 +1467,7 @@ def _run_grug_local(
             hooks_read_state=hooks_read_state,
             step_eval=step_eval,
             preemption_retention=config.trainer.preemption_retention,
+            eval_at_start=config.trainer.eval_at_start,
         )
 
     levanter.tracker.current_tracker().finish()
