@@ -11,7 +11,7 @@ matmuls (OpenBLAS). Under ``LocalClient`` the step embeds every shard of a sourc
 (``InlineRunner``). This module measures, on R0's normalize shards and the pinned Luxical weights:
 
 - ``stage``: the step's own pipeline (``pipeline.py`` functions) under the default ``LocalClient``; ``--runner inline``
-  is how R0 ran it, ``subprocess`` embeds each shard in its own process, ``pinned1``/``pinned2``/``pinned4`` also pin
+  is how R0 ran it, ``subprocess`` embeds each shard in its own process, ``pinned1`` .. ``pinned8`` also pin
   it to that many CPUs of one L3 domain (:mod:`.core_pinning`). Thread env vars from the environment reach the
   children.
 - ``forward``: one process embedding preloaded documents in ``--batch`` windows, timing each embedder phase; restrict
@@ -57,6 +57,7 @@ RUNNERS = {
     "pinned1": functools.partial(PinnedSubprocessRunner, cpus=1),
     "pinned2": functools.partial(PinnedSubprocessRunner, cpus=2),
     "pinned4": functools.partial(PinnedSubprocessRunner, cpus=4),
+    "pinned8": functools.partial(PinnedSubprocessRunner, cpus=8),
 }
 THREAD_ENV = ("NUMBA_NUM_THREADS", "RAYON_NUM_THREADS", "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")
 
