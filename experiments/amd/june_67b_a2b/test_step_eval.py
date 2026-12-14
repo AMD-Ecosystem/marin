@@ -190,9 +190,9 @@ def test_loop_runs_the_step_eval_before_the_train_step_on_the_eval_steps(monkeyp
     assert None in timeouts and timeouts[-1] == 60.0
 
 
-@pytest.mark.parametrize(("eval_at_start", "expected"), [(False, [4, 8]), (True, [3, 4, 8])])
-def test_eval_at_start_also_evaluates_the_first_step_of_a_resumed_run(monkeypatch, eval_at_start, expected):
-    # Resumed at step 3 with an eval every 4 of 9 steps: steps 4 and 8, plus step 3 with eval_at_start.
+def test_a_resumed_run_also_evaluates_its_first_step(monkeypatch):
+    # Resumed at step 3 with an eval every 4 of 9 steps: step 3 (the first, so the eval compiles with the train
+    # step), then steps 4 and 8.
     num_steps, evaluated = 9, []
 
     def fake_step(state, batch, *, compute_watch):
@@ -234,9 +234,8 @@ def test_eval_at_start_also_evaluates_the_first_step_of_a_resumed_run(monkeypatc
         diagnose_numerics=False,
         hooks_read_state=lambda step: False,
         step_eval=step_eval,
-        eval_at_start=eval_at_start,
     )
-    assert evaluated == expected
+    assert evaluated == [3, 4, 8]
 
 
 @pytest.mark.parametrize(

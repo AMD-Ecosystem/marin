@@ -193,11 +193,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "or permanent (kept; for example one per job of a chain).",
     )
     ckpt.add_argument(
-        "--eval-at-start",
-        action="store_true",
-        help="Also run the step eval at the first step of a resumed run, so it compiles with the train step.",
-    )
-    ckpt.add_argument(
         "--checkpoint-staged-host-gib",
         type=float,
         help="Host memory a process may hold in staged checkpoint chunks (TensorStoreWriteConfig."
@@ -459,7 +454,6 @@ def build_run_config(args: argparse.Namespace) -> GrugRunConfig:
     grug_trainer = dataclasses.replace(
         grug_trainer,
         preemption_retention=CheckpointRetention(args.preemption_save),
-        eval_at_start=args.eval_at_start,
     )
     return GrugRunConfig(
         model=model,
