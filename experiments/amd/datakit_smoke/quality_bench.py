@@ -8,8 +8,9 @@ busy cores, against upstream's ~1,170 (score.py docstring, laptop CPU, separate 
 zephyr workers are threads of the driver, so R0 scored every shard of a source in one process with concurrent JAX CPU
 calls. This module measures, on the same tokenize + normalize shards and model dir:
 
-- ``stage``: the step's own pipeline (``score.py`` functions, ``InlineRunner``) under the default ``LocalClient``, as R0
-  ran it.
+- ``stage``: the step's own pipeline (``score.py`` functions) under the default ``LocalClient``; ``--runner inline`` is
+  how R0 ran it, ``--runner subprocess`` scores each shard in its own process. ``XLA_FLAGS`` from the environment
+  reaches the subprocess children.
 - ``forward``: one process scoring preloaded bme windows with ``PooledScorer.score_windows``; vary ``--batch`` and
   restrict cores with ``taskset`` to get the per-core rate. ``--docs`` and ``--skip`` take a slice so several
   processes can split the shards.
@@ -32,7 +33,7 @@ import time
 import numpy as np
 from zephyr.context import ZephyrContext
 from zephyr.dataset import Dataset
-from zephyr.runners import InlineRunner
+from zephyr.runners import InlineRunner, SubprocessRunner
 
 from experiments.datakit.cluster.quality.fast_transformer.artifact import MODEL_CALIB
 from experiments.datakit.cluster.quality.fast_transformer.score import (
@@ -46,6 +47,7 @@ from experiments.datakit.cluster.quality.fast_transformer.scorer import load_poo
 
 MAX_TOKENS = 512
 SOURCE = "sc2-stackoverflow"
+RUNNERS = {"inline": InlineRunner, "subprocess": SubprocessRunner}
 
 
 def cpu_time() -> float:
@@ -93,7 +95,7 @@ def run_stage(args: argparse.Namespace) -> None:
         name="ft-quality-bench",
         resources=WORKER_RESOURCES,
         max_workers=args.max_workers,
-        stage_runner_factory=InlineRunner,
+        stage_runner_factory=RUNNERS[args.runner],
     )
     counters = dict(ctx.execute(pipeline).counters)
     wall, cpu = time.perf_counter() - start_wall, cpu_time() - start_cpu
@@ -139,6 +141,7 @@ def main() -> None:
         mode.add_argument("--tag", default="")
     sub.choices["stage"].add_argument("--out", required=True)
     sub.choices["stage"].add_argument("--max-workers", type=int, default=240)
+    sub.choices["stage"].add_argument("--runner", choices=sorted(RUNNERS), default="inline")
     forward = sub.choices["forward"]
     forward.add_argument("--batch", type=int, default=64)
     forward.add_argument("--docs", type=int, default=0, help="0 = all")
