@@ -81,6 +81,11 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--layers", type=int, help="Override the preset layer count.")
     parser.add_argument("--seq-len", type=int, help="Override the preset sequence length.")
     parser.add_argument(
+        "--qk-mult",
+        type=float,
+        help="Override the preset qk_mult on every layer (June's seq-64k cooldown: 1.3 x YaRN mscale 1.2079 = 1.5703).",
+    )
+    parser.add_argument(
         "--batch-size",
         type=int,
         help="Global batch of one step in sequences (default: one per device per microbatch).",
@@ -155,6 +160,8 @@ def build_model(args: argparse.Namespace) -> tuple[GrugModelConfig, str]:
     model = dataclasses.replace(model, attention_implementation=args.attention)
     if args.layers is not None:
         model = dataclasses.replace(model, num_layers=args.layers)
+    if args.qk_mult is not None:
+        model = dataclasses.replace(model, qk_mult=args.qk_mult)
     return model, default_mp
 
 
