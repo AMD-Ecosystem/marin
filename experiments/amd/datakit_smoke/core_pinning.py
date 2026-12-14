@@ -20,7 +20,7 @@ from pathlib import Path
 from zephyr.runners import SubprocessRunner
 
 SYS_CPU = Path("/sys/devices/system/cpu")
-CPUS_PER_SHARD = 1
+CPUS_PER_SHARD = 2  # score.WORKER_RESOURCES; 1.5x faster than 1 CPU for 11% more CPU-s (m12-05)
 
 
 def l3_domains(cpus: set[int]) -> list[list[int]]:
