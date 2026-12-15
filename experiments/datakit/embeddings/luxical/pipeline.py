@@ -156,9 +156,12 @@ def _load_embedder_from_shared() -> Any:
     npz_url: str = zephyr_worker_ctx().get_shared(_LUXICAL_SHARED_KEY)
     fd, local = tempfile.mkstemp(prefix="luxical-", suffix=".npz")
     os.close(fd)
-    StoragePath(npz_url).download_to(local)
-    logger.info("Loading native Luxical embedder from %s (staged at %s)", local, npz_url)
-    return Embedder.load(local)
+    try:
+        StoragePath(npz_url).download_to(local)
+        logger.info("Loading native Luxical embedder from %s (staged at %s)", local, npz_url)
+        return Embedder.load(local)
+    finally:
+        os.unlink(local)
 
 
 def _stage_luxical_to_gcs(repo_id: str, weights_filename: str, revision: str) -> str:

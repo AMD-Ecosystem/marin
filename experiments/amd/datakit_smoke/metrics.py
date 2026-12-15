@@ -262,7 +262,7 @@ def patch_embed_runner_to_pinned() -> None:
 def patch_subprocess_runner(recorder: Recorder) -> None:
     """Shard children run through ``task_probe`` and get ``RAYON_NUM_THREADS`` from the task's CPU request.
 
-    A runner that set ``RAYON_NUM_THREADS`` itself (a pinned one) keeps its value.
+    A pinned child gets its CPU count instead.
     """
     original_execute = SubprocessRunner.execute
     original_child = SubprocessRunner._child_returncode
@@ -273,8 +273,10 @@ def patch_subprocess_runner(recorder: Recorder) -> None:
 
     def child_returncode(self, command, child_env, execution_id, stage_name):
         task = getattr(self, "_smoke_task", None)
-        threads = max(1, round(task.cost.cpu)) if task is not None and task.cost.cpu else 1
-        threads = int(child_env.get("RAYON_NUM_THREADS", threads))
+        if isinstance(self, PinnedSubprocessRunner):
+            threads = self.cpus
+        else:
+            threads = max(1, round(task.cost.cpu)) if task is not None and task.cost.cpu else 1
         child_env = {
             **child_env,
             "RAYON_NUM_THREADS": str(threads),

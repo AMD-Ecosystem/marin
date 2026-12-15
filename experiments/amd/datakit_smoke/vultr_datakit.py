@@ -22,9 +22,10 @@ use of every step. ``check`` writes ``O/metrics/summary.json`` and ``summary.org
 succeeded and the controls behaved.
 
 Deviations from upstream, all explicit here: stages that leave the Zephyr runner unset run each shard in a
-subprocess instead of a driver thread; shard children get ``RAYON_NUM_THREADS`` from the task's CPU request; the
-quality model and decontamination corpus are the stand-ins ``--quality-model`` (STUB-T, :mod:`.stub_quality`) and
-STUB-D (:mod:`.stub_decon`) from ``--assets``.
+subprocess instead of a driver thread; quality and embed shards run in subprocesses pinned to CPUs of one L3 domain
+(:mod:`.core_pinning`); shard children get ``RAYON_NUM_THREADS`` from the task's CPU request, pinned ones from their
+CPU count; the quality model and decontamination corpus are the stand-ins ``--quality-model`` (STUB-T,
+:mod:`.stub_quality`) and STUB-D (:mod:`.stub_decon`) from ``--assets``.
 """
 
 import argparse

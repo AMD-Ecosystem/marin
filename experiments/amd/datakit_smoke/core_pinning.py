@@ -92,10 +92,10 @@ class PinnedSubprocessRunner(SubprocessRunner):
 
     def __init__(self, cpus: int = CPUS_PER_SHARD):
         super().__init__()
-        self._cpus = cpus
+        self.cpus = cpus
 
     def _child_returncode(self, command, child_env, execution_id, stage_name):
-        with node_pool().acquire(self._cpus) as cpus:
+        with node_pool().acquire(self.cpus) as cpus:
             pinned = ["taskset", "-c", ",".join(map(str, cpus)), *command]
             child_env = {**child_env, "RAYON_NUM_THREADS": str(len(cpus))}
             return super()._child_returncode(pinned, child_env, execution_id, stage_name)
