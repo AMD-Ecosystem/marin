@@ -12,8 +12,10 @@ import logging
 import math
 import os
 import pathlib
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -44,12 +46,31 @@ from rigging.filesystem.cross_region import record_transfer
 from rigging.filesystem.storage_path import StoragePath, prefix_join
 
 from levanter._debug_logging import flush_debug_output
-from levanter.checkpoint_manifest import CheckpointArray, build_manifest, read_manifest, write_manifest
+from levanter.checkpoint_manifest import CheckpointArray, CheckpointManifest, build_manifest, read_manifest, write_manifest
+from levanter.checkpoint_s3 import (
+    RemoteCheckpointArchiver,
+    assign_s3_buckets,
+    collect_checkpoint_files,
+    copy_files_to_nfs,
+    ensure_s3_fsspec_configured,
+    is_s3_uri,
+    local_cache_dir_for,
+    local_cache_ready_on_all_ranks,
+    nfs_checkpoint_ready_on_all_ranks,
+    nfs_staging_dir_for,
+    parse_s3_uri,
+    prune_local_cache,
+    read_local_shard_metadata,
+    upload_files_to_s3,
+    write_local_shard_metadata,
+)
 from levanter.checkpoint_tiers import (
+    HostData,
     HostMemoryTier,
     LocalDiskTier,
     Snapshot,
     SnapshotTier,
+    _host_view,
     assign_tiers,
     snapshot_into_tiers,
 )
@@ -60,7 +81,10 @@ logger = logging.getLogger(__name__)
 
 ARRAY_DRIVER = "zarr3"
 FileIoLocking = Literal["os", "lockfile", "none"]
+KvStoreDriver = Literal["ocdbt", "direct"]
+OcdbtManifestKind = Literal["single", "numbered"]
 KVSTORE_DRIVER = "ocdbt"
+DIRECT_KVSTORE_DRIVER = "direct"
 _FILE_KVSTORE_DRIVER = "file"
 # TensorStore's file driver writes a key through "<key>.__lock" and renames it into place.
 _LOCK_FILE_SUFFIX = ".__lock"
@@ -298,16 +322,76 @@ class TensorStoreWriteConfig:
     A share that fits within ``max_staged_host_bytes`` skips the disk.
     """
 
+    kvstore_driver: KvStoreDriver = KVSTORE_DRIVER
+    """Storage layout beneath zarr3: ``ocdbt`` (default) or lock-free ``direct`` chunk files."""
+
+    ocdbt_manifest_kind: OcdbtManifestKind | None = None
+    """OCDBT manifest strategy. None selects ``numbered`` on S3 (required by Ceph RGW/Vultr S3) and default elsewhere."""
+
+    ocdbt_target_data_file_size: int | None = None
+    """Optional OCDBT data file size target in bytes (e.g. 16 MiB on S3 stores with large-object throttling)."""
+
+    s3_request_concurrency: int | None = None
+    """Optional TensorStore ``s3_request_concurrency`` limit for direct S3 writes."""
+
+    s3_data_buckets: tuple[str, ...] = ()
+    """Optional S3 buckets to stripe ``direct`` zarr3 arrays across (breaks single-bucket bandwidth caps)."""
+
+    local_cache_path: str | None = None
+    """Node-local NVMe directory for write-through local zarr3 caching (Path 2 / Path 3) and fast warm restarts."""
+
+    local_cache_keep: int = 1
+    """Number of completed local NVMe cached checkpoints retained per node under ``local_cache_path``."""
+
+    nfs_staging_path: str | None = None
+    """Shared NFS directory acting as Tier 2 durable staging between Local NVMe and S3 (Path 3)."""
+
+    nfs_copy_concurrency: int = 16
+    """Parallel file-copy worker threads for NVMe -> Shared NFS promotion (Path 3)."""
+
+    nfs_staging_wait_for_s3: bool = False
+    """If True, each Path 3 save's commit future waits for Tier 3 S3 archival; if False, S3 archives decoupled."""
+
+    s3_upload_concurrency: int = 16
+    """Concurrent S3 PUT/multipart upload workers for Path 2 / Path 3 NVMe->S3 and NFS->S3 promotion."""
+
+    s3_multipart_threshold_bytes: int = 16 * 1024**2
+    """Files larger than this use parallel S3 multipart upload in Path 2 / Path 3."""
+
+    s3_multipart_part_bytes: int = 16 * 1024**2
+    """Part size for parallel S3 multipart uploads in Path 2 / Path 3."""
+
     def __post_init__(self) -> None:
         if self.local_spill_path is not None and "://" in self.local_spill_path:
             raise ValueError(f"local_spill_path must be a local directory, got {self.local_spill_path}")
+        if self.local_cache_path is not None and "://" in self.local_cache_path:
+            raise ValueError(f"local_cache_path must be a local directory, got {self.local_cache_path}")
+        if self.nfs_staging_path is not None and "://" in self.nfs_staging_path:
+            raise ValueError(f"nfs_staging_path must be a local/NFS directory, got {self.nfs_staging_path}")
         if self.max_write_replicas < 1:
             raise ValueError(f"max_write_replicas must be at least 1, got {self.max_write_replicas}")
-        for name in ("min_replica_slice_bytes", "max_chunk_bytes", "max_staged_host_bytes", "data_copy_concurrency"):
+        for name in (
+            "min_replica_slice_bytes",
+            "max_chunk_bytes",
+            "max_staged_host_bytes",
+            "data_copy_concurrency",
+            "nfs_copy_concurrency",
+            "s3_upload_concurrency",
+            "s3_multipart_threshold_bytes",
+            "s3_multipart_part_bytes",
+        ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
         if self.cache_pool_bytes < 0:
             raise ValueError(f"cache_pool_bytes must be non-negative, got {self.cache_pool_bytes}")
+        if self.local_cache_keep < 0:
+            raise ValueError(f"local_cache_keep must be non-negative, got {self.local_cache_keep}")
+        if self.s3_request_concurrency is not None and self.s3_request_concurrency <= 0:
+            raise ValueError(f"s3_request_concurrency must be positive, got {self.s3_request_concurrency}")
+        if self.ocdbt_target_data_file_size is not None and self.ocdbt_target_data_file_size <= 0:
+            raise ValueError(f"ocdbt_target_data_file_size must be positive, got {self.ocdbt_target_data_file_size}")
+        if isinstance(self.s3_data_buckets, list):
+            object.__setattr__(self, "s3_data_buckets", tuple(self.s3_data_buckets))
 
 
 # Every TensorStore concurrency knob a checkpoint read can reach, across kvstore drivers.
@@ -347,11 +431,26 @@ class TensorStoreReadConfig:
     The one-reader mode falls back to per-replica reads on TPU and unsupported shardings.
     """
 
+    s3_request_concurrency: int | None = None
+    """Optional S3-specific concurrency override (e.g. 8-16 for Vultr S3 to avoid HTTP/2 throttling)."""
+
+    local_cache_path: str | None = None
+    """Node-local NVMe cache root checked first on restore (Tier 1)."""
+
+    nfs_staging_path: str | None = None
+    """Shared NFS staging root checked second on restore before falling back to S3 (Tier 2)."""
+
     def __post_init__(self) -> None:
         if self.max_in_flight_bytes <= 0:
             raise ValueError(f"max_in_flight_bytes must be positive, got {self.max_in_flight_bytes}")
         if self.request_concurrency <= 0:
             raise ValueError(f"request_concurrency must be positive, got {self.request_concurrency}")
+        if self.s3_request_concurrency is not None and self.s3_request_concurrency <= 0:
+            raise ValueError(f"s3_request_concurrency must be positive, got {self.s3_request_concurrency}")
+        if self.local_cache_path is not None and "://" in self.local_cache_path:
+            raise ValueError(f"local_cache_path must be a local directory, got {self.local_cache_path}")
+        if self.nfs_staging_path is not None and "://" in self.nfs_staging_path:
+            raise ValueError(f"nfs_staging_path must be a local/NFS directory, got {self.nfs_staging_path}")
 
 
 def _tensorstore_read_context(config: TensorStoreReadConfig) -> ts.Context:
@@ -360,6 +459,8 @@ def _tensorstore_read_context(config: TensorStoreReadConfig) -> ts.Context:
     # A driver ignores a resource it does not use, so set every store's knob together.
     for resource in _CONCURRENCY_RESOURCES:
         spec[resource] = {"limit": config.request_concurrency}
+    if config.s3_request_concurrency is not None:
+        spec["s3_request_concurrency"] = {"limit": config.s3_request_concurrency}
     return ts.Context(spec)
 
 
@@ -629,8 +730,18 @@ def _tensorstore_write_context(config: TensorStoreWriteConfig, file_io_locking: 
     spec["cache_pool"] = {"total_bytes_limit": config.cache_pool_bytes}
     spec["cache_pool#remote"] = {"total_bytes_limit": config.cache_pool_bytes}
     spec["data_copy_concurrency"] = {"limit": config.data_copy_concurrency}
+    if config.s3_request_concurrency is not None:
+        spec["s3_request_concurrency"] = {"limit": config.s3_request_concurrency}
     if file_io_locking is not None:
         spec["file_io_locking"] = {"mode": file_io_locking}
+    return ts.Context(spec)
+
+
+def _local_nvme_write_context(config: TensorStoreWriteConfig) -> ts.Context:
+    spec = ts_impl._TS_CONTEXT.spec.to_json()
+    spec["cache_pool"] = {"total_bytes_limit": config.cache_pool_bytes}
+    spec["data_copy_concurrency"] = {"limit": max(config.data_copy_concurrency, 32)}
+    spec["file_io_concurrency"] = {"limit": max(config.data_copy_concurrency, 32)}
     return ts.Context(spec)
 
 
@@ -723,27 +834,13 @@ def _capped_chunk_shape(local_shape: tuple[int, ...], itemsize: int, max_chunk_b
     return tuple(chunk)
 
 
-def plan_array_write(path: str, array, config: TensorStoreWriteConfig) -> _WritePlan:
-    """Decide how ``array`` is divided among the processes holding it.
-
-    Split along the first shard axis that divides evenly by the replica count, after Orbax's
-    ``replica_slices.py``. Every process must reach the same answer, so this depends only on
-    ``path`` and the global shape and sharding. A replica count dividing no axis takes the
-    widest smaller one that does. The sole writer for an un-splittable array comes from ``path``.
-    """
-    shape = tuple(array.shape)
-    itemsize = array.dtype.itemsize
-
-    if not isinstance(array, jax.Array):
-        # Unsharded host array: one process writes all of it.
-        return _WritePlan(
-            chunk_shape=_capped_chunk_shape(shape, itemsize, config.max_chunk_bytes),
-            split_axis=None,
-            write_replicas=1,
-            block=0,
-        )
-
-    sharding = array.sharding
+def _plan_array_write_from_sharding(
+    path: str,
+    shape: tuple[int, ...],
+    itemsize: int,
+    sharding: Sharding,
+    config: TensorStoreWriteConfig,
+) -> _WritePlan:
     shard_shape = _shard_shape(sharding, shape)
     replica_count = _uniform_replica_count(sharding, shape)
     single_writer = _WritePlan(
@@ -783,6 +880,29 @@ def plan_array_write(path: str, array, config: TensorStoreWriteConfig) -> _Write
     return single_writer
 
 
+def plan_array_write(path: str, array, config: TensorStoreWriteConfig) -> _WritePlan:
+    """Decide how ``array`` is divided among the processes holding it.
+
+    Split along the first shard axis that divides evenly by the replica count, after Orbax's
+    ``replica_slices.py``. Every process must reach the same answer, so this depends only on
+    ``path`` and the global shape and sharding. A replica count dividing no axis takes the
+    widest smaller one that does. The sole writer for an un-splittable array comes from ``path``.
+    """
+    shape = tuple(array.shape)
+    itemsize = array.dtype.itemsize
+
+    if not isinstance(array, jax.Array):
+        # Unsharded host array: one process writes all of it.
+        return _WritePlan(
+            chunk_shape=_capped_chunk_shape(shape, itemsize, config.max_chunk_bytes),
+            split_axis=None,
+            write_replicas=1,
+            block=0,
+        )
+
+    return _plan_array_write_from_sharding(path, shape, itemsize, array.sharding, config)
+
+
 def _shard_write_region(shard, plan: _WritePlan) -> _ShardWrite | None:
     """What this device writes for this array, or None when it writes nothing."""
     if plan.split_axis is None:
@@ -815,11 +935,37 @@ def _process_staged_bytes(array, plan: _WritePlan) -> int:
     )
 
 
+def _ocdbt_kvstore_spec(
+    checkpoint_root: str,
+    config: TensorStoreWriteConfig | None = None,
+) -> dict[str, Any]:
+    """Build an OCDBT kvstore spec, defaulting to ``manifest_kind='numbered'`` on S3.
+
+    S3-compatible stores such as Ceph RGW (Vultr S3) reject conditional ``PUT If-Match`` on
+    ``manifest.ocdbt`` with HTTP 412, causing default ``single`` OCDBT commits to retry forever.
+    ``numbered`` manifests use ``PUT If-None-Match: *`` which is atomic and universally supported.
+    """
+    base = build_kvstore_spec(checkpoint_root)
+    kv: dict[str, Any] = {"driver": KVSTORE_DRIVER, "base": base}
+    manifest_kind = config.ocdbt_manifest_kind if config is not None else None
+    if manifest_kind is None and base["driver"] == "s3":
+        manifest_kind = "numbered"
+    ocdbt_config: dict[str, Any] = {}
+    if manifest_kind is not None:
+        ocdbt_config["manifest_kind"] = manifest_kind
+    if ocdbt_config:
+        kv["config"] = ocdbt_config
+    if config is not None and config.ocdbt_target_data_file_size is not None:
+        kv["target_data_file_size"] = config.ocdbt_target_data_file_size
+    return kv
+
+
 def _create_ocdbt_spec(
     checkpoint_root: str,
     array_path: str | None,
     *,
     entry: "CheckpointArray | None" = None,
+    config: TensorStoreWriteConfig | None = None,
 ) -> dict:
     """Build a TensorStore spec over an OCDBT kvstore.
 
@@ -828,7 +974,7 @@ def _create_ocdbt_spec(
     """
     spec: dict[str, Any] = {
         "driver": ARRAY_DRIVER,
-        "kvstore": {"driver": KVSTORE_DRIVER, "base": build_kvstore_spec(checkpoint_root)},
+        "kvstore": _ocdbt_kvstore_spec(checkpoint_root, config=config),
     }
 
     if array_path:
@@ -841,6 +987,32 @@ def _create_ocdbt_spec(
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": list(entry.chunk_shape)}},
         }
 
+    return spec
+
+
+def _create_direct_spec(
+    checkpoint_root: str,
+    array_path: str | None,
+    *,
+    entry: "CheckpointArray | None" = None,
+    bucket_override: str | None = None,
+) -> dict:
+    """Build a lock-free direct zarr3 TensorStore spec over ``file``, ``s3``, or ``gcs``."""
+    root = checkpoint_root
+    if bucket_override is not None and is_s3_uri(checkpoint_root):
+        _, prefix = parse_s3_uri(checkpoint_root)
+        root = f"s3://{bucket_override}/{prefix}" if prefix else f"s3://{bucket_override}"
+    full_path = prefix_join(root, array_path) if array_path else root
+    spec: dict[str, Any] = {
+        "driver": ARRAY_DRIVER,
+        "kvstore": build_kvstore_spec(full_path),
+    }
+    if entry is not None:
+        spec["metadata"] = {
+            "shape": list(entry.shape),
+            "data_type": entry.dtype,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": list(entry.chunk_shape)}},
+        }
     return spec
 
 
@@ -921,6 +1093,35 @@ def _log_write_share(
     )
 
 
+_DEFAULT_S3_ARCHIVER_LOCK = threading.Lock()
+_DEFAULT_S3_ARCHIVER: RemoteCheckpointArchiver | None = None
+
+
+def get_default_s3_archiver() -> RemoteCheckpointArchiver:
+    """Return the process-wide fallback S3 archiver for standalone Path 3 saves."""
+    global _DEFAULT_S3_ARCHIVER
+    with _DEFAULT_S3_ARCHIVER_LOCK:
+        if _DEFAULT_S3_ARCHIVER is None:
+            _DEFAULT_S3_ARCHIVER = RemoteCheckpointArchiver()
+        return _DEFAULT_S3_ARCHIVER
+
+
+def _write_plan_config_dict(config: TensorStoreWriteConfig) -> dict[str, int]:
+    return {
+        "max_write_replicas": config.max_write_replicas,
+        "min_replica_slice_bytes": config.min_replica_slice_bytes,
+        "max_chunk_bytes": config.max_chunk_bytes,
+    }
+
+
+def _effective_kvstore_driver(config: TensorStoreWriteConfig, checkpoint_dir: str) -> KvStoreDriver:
+    # Path 2 (NVMe -> S3) and Path 3 (NVMe -> NFS -> S3) always use lock-free direct zarr3 so
+    # chunk files promote 1:1 across NVMe, NFS, and S3 without re-encoding or manifest locks.
+    if is_s3_uri(checkpoint_dir) and (config.local_cache_path is not None or config.nfs_staging_path is not None):
+        return DIRECT_KVSTORE_DRIVER
+    return config.kvstore_driver
+
+
 def tree_serialize_leaves_tensorstore(
     checkpoint_dir,
     pytree,
@@ -932,9 +1133,13 @@ def tree_serialize_leaves_tensorstore(
     debug_checkpointer: bool = False,
     debug_log_flush: Callable[[logging.Logger], None] | None = flush_debug_output,
     write_config: Optional[TensorStoreWriteConfig] = None,
+    s3_archiver: RemoteCheckpointArchiver | None = None,
+    on_s3_archived: Optional[Callable[[], None]] = None,
 ) -> int:
     """Serialize a PyTree and return the peak host bytes staged by this process."""
     write_config = write_config or TensorStoreWriteConfig()
+    checkpoint_dir_str = str(checkpoint_dir)
+    ensure_s3_fsspec_configured(checkpoint_dir_str)
 
     if manager is None:
         manager = array_ser.GlobalAsyncCheckpointManager()
@@ -959,7 +1164,7 @@ def tree_serialize_leaves_tensorstore(
     if debug_checkpointer:
         logger.info(
             "Checkpoint tensorstore serialize start: dir=%s arrays=%d total=%s largest=%s (%s)",
-            checkpoint_dir,
+            checkpoint_dir_str,
             len(arrays),
             _format_gib(total_array_bytes),
             largest_path or "<none>",
@@ -970,51 +1175,94 @@ def tree_serialize_leaves_tensorstore(
 
     plans = [plan_array_write(path, array, write_config) for path, array in zip(paths, arrays)]
     _log_write_share(paths, arrays, plans, total_array_bytes)
+
+    kvstore_driver = _effective_kvstore_driver(write_config, checkpoint_dir_str)
+    array_bucket_map: dict[str, str] = {}
+    if kvstore_driver == DIRECT_KVSTORE_DRIVER and is_s3_uri(checkpoint_dir_str) and write_config.s3_data_buckets:
+        array_bucket_map = assign_s3_buckets(
+            [(path, _estimate_array_nbytes(array)) for path, array in zip(paths, arrays)],
+            write_config.s3_data_buckets,
+        )
+
     entries = [
         CheckpointArray(
             path=path,
             shape=tuple(array.shape),
             dtype=jnp.dtype(array.dtype).name,
             chunk_shape=plan.chunk_shape,
+            bucket=array_bucket_map.get(path),
         )
         for path, array, plan in zip(paths, arrays, plans)
     ]
-    tspecs = [_create_ocdbt_spec(checkpoint_dir, entry.path, entry=entry) for entry in entries]
+    manifest = build_manifest(entries, array_driver=ARRAY_DRIVER, kvstore_driver=kvstore_driver)
 
-    if jax.process_index() == 0:
-        write_manifest(
-            checkpoint_dir, build_manifest(entries, array_driver=ARRAY_DRIVER, kvstore_driver=KVSTORE_DRIVER)
-        )
+    if kvstore_driver == DIRECT_KVSTORE_DRIVER:
+        tspecs = [
+            _create_direct_spec(checkpoint_dir_str, entry.path, entry=entry, bucket_override=entry.bucket)
+            for entry in entries
+        ]
+    else:
+        tspecs = [
+            _create_ocdbt_spec(checkpoint_dir_str, entry.path, entry=entry, config=write_config) for entry in entries
+        ]
+
+    use_staged_s3_path = is_s3_uri(checkpoint_dir_str) and (
+        write_config.local_cache_path is not None or write_config.nfs_staging_path is not None
+    )
+
+    if not use_staged_s3_path and jax.process_index() == 0:
+        write_manifest(checkpoint_dir_str, manifest)
 
     # Pre-charge the cross-region budget: tensorstore bypasses fsspec, so CrossRegionGuardedFS
     # never sees these bytes. No-op for a local or same-region checkpoint_dir.
-    record_transfer(total_array_bytes, checkpoint_dir)
+    record_transfer(total_array_bytes, checkpoint_dir_str)
 
     if debug_checkpointer:
         split = sum(1 for plan in plans if plan.split_axis is not None)
         logger.info(
-            "Checkpoint tensorstore serialize starting writes for %s: %d/%d arrays replica-split",
-            checkpoint_dir,
+            "Checkpoint tensorstore serialize starting writes for %s: %d/%d arrays replica-split (driver=%s)",
+            checkpoint_dir_str,
             split,
             len(plans),
+            kvstore_driver,
         )
         if debug_log_flush is not None:
             debug_log_flush(logger)
 
-    staged_host_bytes = _serialize_arrays(
-        arrays,
-        tspecs,
-        plans,
-        manager,
-        write_config,
-        str(checkpoint_dir),
-        commit_callback,
-        on_local_commit,
-        on_staged,
-    )
+    if use_staged_s3_path:
+        staged_host_bytes = _serialize_arrays_staged_to_s3(
+            paths=paths,
+            arrays=arrays,
+            entries=entries,
+            manifest=manifest,
+            plans=plans,
+            array_bucket_map=array_bucket_map,
+            manager=manager,
+            config=write_config,
+            checkpoint_dir=checkpoint_dir_str,
+            commit_callback=commit_callback,
+            on_local_commit=on_local_commit,
+            on_staged=on_staged,
+            s3_archiver=s3_archiver,
+            on_s3_archived=on_s3_archived,
+        )
+    else:
+        staged_host_bytes = _serialize_arrays(
+            paths,
+            arrays,
+            tspecs,
+            plans,
+            manager,
+            write_config,
+            checkpoint_dir_str,
+            kvstore_driver,
+            commit_callback,
+            on_local_commit,
+            on_staged,
+        )
 
     if debug_checkpointer:
-        logger.info("Checkpoint tensorstore serialize handed off async commit for %s", checkpoint_dir)
+        logger.info("Checkpoint tensorstore serialize handed off async commit for %s", checkpoint_dir_str)
         if debug_log_flush is not None:
             debug_log_flush(logger)
 
@@ -1221,15 +1469,15 @@ class _CheckpointWrite:
 
 
 def _checkpoint_writes(
+    paths: Sequence[str],
     arrays: Sequence[Any],
     tspecs: Sequence[dict],
     plans: Sequence[_WritePlan],
 ) -> list[_CheckpointWrite]:
     """The writes this process contributes. Other processes skip arrays they do not own."""
     jobs: list[_CheckpointWrite] = []
-    for array, tspec, plan in zip(arrays, tspecs, plans):
+    for path, array, tspec, plan in zip(paths, arrays, tspecs, plans):
         metadata = tspec["metadata"]
-        path = tspec["kvstore"].get("path", "")
         if not isinstance(array, jax.Array):
             # Unsharded and identical everywhere, so process 0 writes all of it.
             if jax.process_index() != 0:
@@ -1298,6 +1546,7 @@ def _array_kvstore(base: ts.KvStore, path: str) -> ts.KvStore:
 def _commit_array_metadata(
     base: ts.KvStore,
     context: ts.Context,
+    paths: Sequence[str],
     tspecs: Sequence[dict],
     commit_order: _CommitOrder | None,
 ) -> None:
@@ -1313,8 +1562,7 @@ def _commit_array_metadata(
         bound = base.with_transaction(txn)
         opened: list[ts.Future] = []
         seen: set[str] = set()
-        for tspec in tspecs:
-            path = tspec["kvstore"].get("path", "")
+        for path, tspec in zip(paths, tspecs):
             if path in seen:
                 continue
             seen.add(path)
@@ -1350,26 +1598,53 @@ def _future_error(fut: ts.Future) -> BaseException | None:
 def _publish_array_metadata(
     checkpoint_dir: str,
     context: ts.Context,
+    paths: Sequence[str],
     tspecs: Sequence[dict],
     commit_order: _CommitOrder | None,
+    *,
+    config: TensorStoreWriteConfig,
+    kvstore_driver: KvStoreDriver,
 ) -> None:
     """Process 0 commits every array's metadata, and the others wait before opening it.
 
     Opening ``zarr.json`` reads the manifest without the lock. On NFS that read fails with
     ESTALE when another client's commit replaces the manifest, so the others then open with
-    the metadata this published instead of reading it back.
+    the metadata this published instead of reading it back. For direct zarr3, publishing
+    ``zarr.json`` once on rank 0 lets all ranks open with ``assume_metadata=True`` and write
+    disjoint chunks with zero metadata contention.
     """
     if jax.process_index() == 0:
-        base = ts.KvStore.open(
-            {"driver": KVSTORE_DRIVER, "base": build_kvstore_spec(checkpoint_dir)},
-            context=context,
-        ).result()
-        _commit_array_metadata(base, context, tspecs, commit_order)
+        if kvstore_driver == DIRECT_KVSTORE_DRIVER:
+            _publish_direct_zarr_metadata(paths, tspecs, context)
+        else:
+            base = ts.KvStore.open(
+                _ocdbt_kvstore_spec(checkpoint_dir, config=config),
+                context=context,
+            ).result()
+            _commit_array_metadata(base, context, paths, tspecs, commit_order)
     jax_utils.barrier_sync()
+
+
+def _publish_direct_zarr_metadata(
+    paths: Sequence[str],
+    tspecs: Sequence[dict],
+    context: ts.Context,
+) -> None:
+    """Create ``zarr.json`` for every direct zarr3 array in parallel."""
+    seen: set[str] = set()
+    opened: list[ts.Future] = []
+    for path, tspec in zip(paths, tspecs):
+        if path in seen:
+            continue
+        seen.add(path)
+        opened.append(ts.open(ts.Spec(tspec), create=True, open=True, context=context))
+    for future in opened:
+        future.result()
 
 
 def _write_each_chunk(
     jobs: Sequence[_CheckpointWrite],
+    paths: Sequence[str],
     tspecs: Sequence[dict],
     config: TensorStoreWriteConfig,
     context: ts.Context,
@@ -1377,18 +1652,24 @@ def _write_each_chunk(
     commit_order: _CommitOrder | None,
     *,
     published_metadata: bool,
+    kvstore_driver: KvStoreDriver = KVSTORE_DRIVER,
 ) -> tuple[HostByteBudget, list[ts.Future]]:
     """Commit every chunk on its own as soon as it is staged."""
     gate = HostByteBudget(config.max_staged_host_bytes)
     commit_futures: list[ts.Future] = []
-    tspec_by_path = {tspec["kvstore"].get("path", ""): tspec for tspec in tspecs}
+    tspec_by_path = dict(zip(paths, tspecs))
     stores: dict[str, ts.Future] = {}
     base: ts.KvStore | None = None
 
     def store_for(path: str) -> ts.Future:
         store = stores.get(path)
         if store is None:
-            if base is None:
+            if kvstore_driver == DIRECT_KVSTORE_DRIVER:
+                if published_metadata:
+                    store = ts.open(ts.Spec(tspec_by_path[path]), assume_metadata=True, context=context)
+                else:
+                    store = ts.open(ts.Spec(tspec_by_path[path]), create=True, open=True, context=context)
+            elif base is None:
                 store = ts.open(ts.Spec(tspec_by_path[path]), create=True, open=True, context=context)
             else:
                 # assume_metadata skips the unlocked manifest read that fails with ESTALE while
@@ -1458,9 +1739,9 @@ def _write_each_chunk(
         nonlocal base
         # Open every store before any staging wait, so one array's open never queues behind
         # another array's budget wait.
-        if published_metadata:
+        if published_metadata and kvstore_driver != DIRECT_KVSTORE_DRIVER:
             base = await ts.KvStore.open(
-                {"driver": KVSTORE_DRIVER, "base": build_kvstore_spec(checkpoint_dir)},
+                _ocdbt_kvstore_spec(checkpoint_dir, config=config),
                 context=context,
             )
         for job in jobs:
@@ -1504,7 +1785,7 @@ def _write_in_manifest_waves(
 
     async def open_base() -> ts.KvStore:
         return await ts.KvStore.open(
-            {"driver": KVSTORE_DRIVER, "base": build_kvstore_spec(checkpoint_dir)},
+            _ocdbt_kvstore_spec(checkpoint_dir, config=config),
             context=context,
         )
 
@@ -1631,13 +1912,331 @@ def _log_staged_writes(gate: HostByteBudget, config: TensorStoreWriteConfig, num
     )
 
 
+class _DirectZarrSnapshot:
+    """Writes one chunk directly into a node-local zarr3 directory during synchronous overflow."""
+
+    def __init__(self, job: _CheckpointWrite, open_store: Callable[[str], ts.TensorStore]):
+        self._job = job
+        self._open_store = open_store
+
+    def put(self, data: HostData) -> None:
+        host = _host_view(data)
+        store = self._open_store(self._job.path)
+        target = store if self._job.region is None else store[self._job.region.index]
+        target.write(host).commit.result()
+
+    def fail(self, error: BaseException) -> None:
+        pass
+
+    def take(self) -> np.ndarray:
+        raise RuntimeError("Direct zarr3 snapshots are already persisted on local disk and are not taken")
+
+
+class _DirectZarrTier:
+    """Overflow tier that writes directly as zarr3 chunks into a node-local NVMe directory.
+
+    Eliminates the double NVMe write (raw spill -> re-encode) when a checkpoint share exceeds
+    ``max_staged_host_bytes`` in Path 2 and Path 3.
+    """
+
+    holds_host_memory = False
+
+    def __init__(
+        self,
+        local_dir: str,
+        jobs: Sequence[_CheckpointWrite],
+        tspec_by_path: dict[str, dict],
+        context: ts.Context,
+    ):
+        self.directory = local_dir
+        self.name = f"local NVMe zarr3 {local_dir}"
+        self._jobs = jobs
+        self._tspec_by_path = tspec_by_path
+        self._context = context
+        self._stores: dict[str, ts.TensorStore] = {}
+        self._lock = threading.Lock()
+
+    def capacity_bytes(self) -> int:
+        return shutil.disk_usage(self.directory).free
+
+    def _open_store(self, path: str) -> ts.TensorStore:
+        with self._lock:
+            store = self._stores.get(path)
+        if store is not None:
+            return store
+        opened = ts.open(ts.Spec(self._tspec_by_path[path]), assume_metadata=True, context=self._context).result()
+        with self._lock:
+            return self._stores.setdefault(path, opened)
+
+    def snapshot(self, index: int) -> Snapshot:
+        return _DirectZarrSnapshot(self._jobs[index], self._open_store)
+
+    def close(self) -> None:
+        with self._lock:
+            self._stores.clear()
+
+
+def _attach_local_commit_callback(
+    commit_futures: Sequence[ts.Future],
+    on_local_commit: Optional[Callable[[str], None]],
+) -> None:
+    if on_local_commit is None:
+        return
+    remaining = len(commit_futures)
+    callback_lock = threading.Lock()
+    local_status = "local_completed"
+
+    def local_write_finished(future: ts.Future) -> None:
+        nonlocal remaining, local_status
+        try:
+            future.result()
+            failed = False
+        except BaseException:
+            failed = True
+        with callback_lock:
+            if failed:
+                local_status = "local_failed"
+            remaining -= 1
+            if remaining == 0:
+                on_local_commit(local_status)
+
+    for future in commit_futures:
+        future.add_done_callback(local_write_finished)
+    if not commit_futures:
+        on_local_commit(local_status)
+
+
+def _serialize_arrays_staged_to_s3(
+    *,
+    paths: Sequence[str],
+    arrays: Sequence[Any],
+    entries: Sequence[CheckpointArray],
+    manifest: CheckpointManifest,
+    plans: Sequence[_WritePlan],
+    array_bucket_map: dict[str, str],
+    manager: array_ser.GlobalAsyncCheckpointManager,
+    config: TensorStoreWriteConfig,
+    checkpoint_dir: str,
+    commit_callback: Callable,
+    on_local_commit: Optional[Callable[[str], None]],
+    on_staged: Optional[Callable[[int], None]],
+    s3_archiver: RemoteCheckpointArchiver | None,
+    on_s3_archived: Optional[Callable[[], None]],
+) -> int:
+    """Path 2 (Memory -> Local NVMe -> S3) and Path 3 (Memory -> Local NVMe -> Shared NFS -> S3)."""
+    manager.wait_until_finished()
+
+    if config.local_cache_path is not None:
+        local_dir = local_cache_dir_for(config.local_cache_path, checkpoint_dir)
+        os.makedirs(local_dir, exist_ok=True)
+        keep_local_dir = True
+    else:
+        spill_root = config.local_spill_path or tempfile.gettempdir()
+        os.makedirs(spill_root, exist_ok=True)
+        local_dir = tempfile.mkdtemp(prefix="levanter-s3-stage-", dir=spill_root)
+        keep_local_dir = False
+
+    local_tspecs = [_create_direct_spec(local_dir, entry.path, entry=entry) for entry in entries]
+    local_tspec_by_path = dict(zip(paths, local_tspecs))
+    local_context = _local_nvme_write_context(config)
+    _publish_direct_zarr_metadata(paths, local_tspecs, local_context)
+
+    jobs = _checkpoint_writes(paths, arrays, local_tspecs, plans)
+    share_bytes = sum(job.num_bytes for job in jobs)
+
+    tiers: list[SnapshotTier] = [HostMemoryTier(config.max_staged_host_bytes)]
+    if share_bytes > config.max_staged_host_bytes:
+        tiers.append(_DirectZarrTier(local_dir, jobs, local_tspec_by_path, local_context))
+
+    sizes = [job.num_bytes for job in jobs]
+    try:
+        assignment = assign_tiers(sizes, [tier.capacity_bytes() for tier in tiers])
+    except BaseException:
+        for tier in tiers:
+            tier.close()
+        if not keep_local_dir:
+            shutil.rmtree(local_dir, ignore_errors=True)
+        raise
+
+    snapshots = [tiers[tier].snapshot(index) for index, tier in enumerate(assignment)]
+    host_drain_jobs = [
+        replace(job, stage=_take_snapshot(snapshot))
+        for job, snapshot, assigned in zip(jobs, snapshots, assignment)
+        if assigned == 0
+    ]
+
+    snapshot_done = threading.Event()
+    snapshot_error: list[BaseException | None] = [None]
+    promise, drained = ts.Promise.new()
+
+    def run_staged_drain() -> None:
+        error: BaseException | None = None
+        try:
+            t_drain_start = time.perf_counter()
+            if host_drain_jobs:
+                _, local_commits = _write_each_chunk(
+                    host_drain_jobs,
+                    paths,
+                    local_tspecs,
+                    config,
+                    local_context,
+                    local_dir,
+                    commit_order=None,
+                    published_metadata=True,
+                    kvstore_driver=DIRECT_KVSTORE_DRIVER,
+                )
+                for fut in local_commits:
+                    err = _future_error(fut)
+                    if err is not None and error is None:
+                        error = err
+
+            snapshot_done.wait()
+            if snapshot_error[0] is not None and error is None:
+                error = snapshot_error[0]
+
+            for tier in tiers:
+                tier.close()
+
+            if error is not None:
+                promise.set_exception(error)
+                return
+
+            write_manifest(local_dir, manifest)
+            if keep_local_dir:
+                write_local_shard_metadata(
+                    local_dir,
+                    checkpoint_path=checkpoint_dir,
+                    process_index=jax.process_index(),
+                    process_count=jax.process_count(),
+                    kvstore_driver=DIRECT_KVSTORE_DRIVER,
+                    write_plan_config=_write_plan_config_dict(config),
+                )
+                assert config.local_cache_path is not None
+                prune_local_cache(config.local_cache_path, config.local_cache_keep, preserve_dir=local_dir)
+            t_nvme = time.perf_counter() - t_drain_start
+
+            files = collect_checkpoint_files(local_dir, include_metadata_files=(jax.process_index() == 0))
+
+            if config.nfs_staging_path is None:
+                # Path 2: Local NVMe -> S3
+                uploaded_bytes, upload_s = upload_files_to_s3(
+                    files,
+                    checkpoint_dir,
+                    array_bucket_map=array_bucket_map or None,
+                    concurrency=config.s3_upload_concurrency,
+                    multipart_threshold=config.s3_multipart_threshold_bytes,
+                    part_bytes=config.s3_multipart_part_bytes,
+                    evict_page_cache=True,
+                )
+                logger.info(
+                    "Path 2 checkpoint promotion complete for %s: NVMe drain %.2fs, S3 upload %.2f GiB in %.2fs (%.1f MiB/s)",
+                    checkpoint_dir,
+                    t_nvme,
+                    uploaded_bytes / 1024**3,
+                    upload_s,
+                    (uploaded_bytes / 1024**2) / max(upload_s, 1e-9),
+                )
+            else:
+                # Path 3: Local NVMe -> Shared NFS -> S3
+                nfs_dir = nfs_staging_dir_for(config.nfs_staging_path, checkpoint_dir)
+                copied_bytes, copy_s = copy_files_to_nfs(
+                    files,
+                    nfs_dir,
+                    concurrency=config.nfs_copy_concurrency,
+                    evict_source_cache=not keep_local_dir,
+                )
+                logger.info(
+                    "Path 3 Tier 2 (NFS) promotion complete for %s -> %s: NVMe drain %.2fs, NFS copy %.2f GiB in %.2fs (%.1f MiB/s)",
+                    checkpoint_dir,
+                    nfs_dir,
+                    t_nvme,
+                    copied_bytes / 1024**3,
+                    copy_s,
+                    (copied_bytes / 1024**2) / max(copy_s, 1e-9),
+                )
+                archive_files = (
+                    files if keep_local_dir else [(rel, os.path.join(nfs_dir, rel)) for rel, _ in files]
+                )
+                if not keep_local_dir:
+                    shutil.rmtree(local_dir, ignore_errors=True)
+
+                if config.nfs_staging_wait_for_s3:
+                    uploaded_bytes, upload_s = upload_files_to_s3(
+                        archive_files,
+                        checkpoint_dir,
+                        array_bucket_map=array_bucket_map or None,
+                        concurrency=config.s3_upload_concurrency,
+                        multipart_threshold=config.s3_multipart_threshold_bytes,
+                        part_bytes=config.s3_multipart_part_bytes,
+                        evict_page_cache=True,
+                    )
+                    logger.info(
+                        "Path 3 Tier 3 (S3 sync) promotion complete for %s: %.2f GiB in %.2fs (%.1f MiB/s)",
+                        checkpoint_dir,
+                        uploaded_bytes / 1024**3,
+                        upload_s,
+                        (uploaded_bytes / 1024**2) / max(upload_s, 1e-9),
+                    )
+                else:
+                    archiver = s3_archiver if s3_archiver is not None else get_default_s3_archiver()
+                    archiver.submit(
+                        source_dir=local_dir if keep_local_dir else nfs_dir,
+                        target_s3_dir=checkpoint_dir,
+                        files=archive_files,
+                        array_bucket_map=array_bucket_map or None,
+                        concurrency=config.s3_upload_concurrency,
+                        multipart_threshold=config.s3_multipart_threshold_bytes,
+                        part_bytes=config.s3_multipart_part_bytes,
+                        on_all_ranks_uploaded=on_s3_archived,
+                        evict_page_cache=True,
+                    )
+
+            promise.set_result(None)
+        except BaseException as exc:
+            if not keep_local_dir and os.path.isdir(local_dir):
+                shutil.rmtree(local_dir, ignore_errors=True)
+            promise.set_exception(exc)
+
+    threading.Thread(target=run_staged_drain, name="levanter-s3-staged-drain", daemon=True).start()
+
+    started = time.perf_counter()
+    try:
+        staged_host_bytes = snapshot_into_tiers(
+            [job.offload for job in jobs], sizes, snapshots, assignment, tiers, config.max_staged_host_bytes
+        )
+    except BaseException as exc:
+        snapshot_error[0] = exc
+        snapshot_done.set()
+        _future_error(drained)
+        raise
+    else:
+        snapshot_done.set()
+
+    placed = ", ".join(
+        f"{_format_gib(sum(size for size, assigned in zip(sizes, assignment) if assigned == tier_index))} in {tier.name}"
+        for tier_index, tier in enumerate(tiers)
+    )
+    logger.info("Checkpoint snapshot placed %s in %.2fs", placed, time.perf_counter() - started)
+
+    commit_futures = [drained]
+    _trim_host_memory_after_commits(commit_futures)
+    manager._add_futures(commit_futures)
+    if on_staged is not None:
+        on_staged(staged_host_bytes)
+    _attach_local_commit_callback(commit_futures, on_local_commit)
+    manager._start_async_commit(commit_callback)
+    return staged_host_bytes
+
+
 def _serialize_arrays(
+    paths: Sequence[str],
     arrays: Sequence[Any],
     tspecs: Sequence[dict],
     plans: Sequence[_WritePlan],
     manager: array_ser.GlobalAsyncCheckpointManager,
     config: TensorStoreWriteConfig,
     checkpoint_dir: str,
+    kvstore_driver: KvStoreDriver,
     commit_callback: Callable,
     on_local_commit: Optional[Callable[[str], None]],
     on_staged: Optional[Callable[[int], None]],
@@ -1652,40 +2251,68 @@ def _serialize_arrays(
     """
     manager.wait_until_finished()
 
-    file_io_locking, writer_lease = _prepare_file_io_locking(config, checkpoint_dir)
+    is_direct = kvstore_driver == DIRECT_KVSTORE_DRIVER
+    is_s3 = is_s3_uri(checkpoint_dir)
+    if is_direct:
+        file_io_locking, writer_lease = None, None
+    else:
+        file_io_locking, writer_lease = _prepare_file_io_locking(config, checkpoint_dir)
     handed_off = False
     try:
-        commit_order = _prepare_commit_order(checkpoint_dir)
+        commit_order = None if is_direct else _prepare_commit_order(checkpoint_dir)
 
         # JAX's process-lifetime context accumulates caches across saves, since each save writes a
         # new OCDBT database (#6785). Give each save bounded caches and copy concurrency of its own.
         context = _tensorstore_write_context(config, file_io_locking)
-        jobs = _checkpoint_writes(arrays, tspecs, plans)
+        jobs = _checkpoint_writes(paths, arrays, tspecs, plans)
         # Each process chooses from its own share.
         share_bytes = sum(job.num_bytes for job in jobs)
-        use_waves = file_io_locking == "lockfile" and share_bytes > config.max_staged_host_bytes
+        # Batch OCDBT manifest commits into waves on lockfile NFS AND on S3 so a checkpoint does
+        # not perform one sequential manifest CAS round-trip per chunk.
+        use_waves = (not is_direct) and (
+            (file_io_locking == "lockfile" and share_bytes > config.max_staged_host_bytes)
+            or (is_s3 and len(jobs) > 1)
+        )
         # Concurrent transactions that both create an array's metadata fail with ALREADY_EXISTS,
         # and per-chunk commits replace the manifest while another process may be opening it.
-        published_metadata = file_io_locking == "lockfile" and jax.process_count() > 1 and bool(tspecs)
+        published_metadata = bool(tspecs) and (
+            is_direct or ((file_io_locking == "lockfile" or is_s3) and jax.process_count() > 1)
+        )
         if published_metadata:
-            _publish_array_metadata(checkpoint_dir, context, tspecs, commit_order)
+            _publish_array_metadata(
+                checkpoint_dir,
+                context,
+                paths,
+                tspecs,
+                commit_order,
+                config=config,
+                kvstore_driver=kvstore_driver,
+            )
 
-        def write(jobs: Sequence[_CheckpointWrite]) -> tuple[HostByteBudget, list[ts.Future]]:
+        def write(batch_jobs: Sequence[_CheckpointWrite]) -> tuple[HostByteBudget, list[ts.Future]]:
             if use_waves:
                 gate, commits = _write_in_manifest_waves(
-                    jobs, tspecs, config, checkpoint_dir, context, commit_order, published_metadata=published_metadata
+                    batch_jobs,
+                    tspecs,
+                    config,
+                    checkpoint_dir,
+                    context,
+                    commit_order,
+                    published_metadata=published_metadata,
                 )
             else:
                 gate, commits = _write_each_chunk(
-                    jobs,
+                    batch_jobs,
+                    paths,
                     tspecs,
                     config,
                     context,
                     checkpoint_dir,
                     commit_order,
                     published_metadata=published_metadata,
+                    kvstore_driver=kvstore_driver,
                 )
-            _log_staged_writes(gate, config, len(jobs), len(commits))
+            _log_staged_writes(gate, config, len(batch_jobs), len(commits))
             return gate, commits
 
         tiers = _snapshot_tiers(config, share_bytes)
@@ -1706,29 +2333,7 @@ def _serialize_arrays(
         manager._add_futures(commit_futures)
         if on_staged is not None:
             on_staged(staged_host_bytes)
-        if on_local_commit is not None:
-            remaining = len(commit_futures)
-            callback_lock = threading.Lock()
-            local_status = "local_completed"
-
-            def local_write_finished(future: ts.Future) -> None:
-                nonlocal remaining, local_status
-                try:
-                    future.result()
-                    failed = False
-                except BaseException:
-                    failed = True
-                with callback_lock:
-                    if failed:
-                        local_status = "local_failed"
-                    remaining -= 1
-                    if remaining == 0:
-                        on_local_commit(local_status)
-
-            for future in commit_futures:
-                future.add_done_callback(local_write_finished)
-            if not commit_futures:
-                on_local_commit(local_status)
+        _attach_local_commit_callback(commit_futures, on_local_commit)
         manager._start_async_commit(commit_callback)
         return staged_host_bytes
     finally:
@@ -1817,6 +2422,7 @@ class _LeafReadPlan:
     temporary_bytes: int
     staging_sharding: NamedSharding | None
     replica_count: int
+    local_write_plan: _WritePlan | None = None
 
 
 @dataclass(frozen=True)
@@ -1833,6 +2439,7 @@ async def _leaf_read_plan(
     *,
     context: ts.Context,
     config: TensorStoreReadConfig,
+    local_plan_config: TensorStoreWriteConfig | None = None,
 ) -> _LeafReadPlan:
     store = await ts.open(tensorstore_spec, open=True, context=context)
     shape = tuple(store.shape)
@@ -1853,8 +2460,12 @@ async def _leaf_read_plan(
     if store.dtype.numpy_dtype != dtype:
         max_read_bytes += shard_bytes
 
+    local_write_plan: _WritePlan | None = None
     staging_sharding = None
-    if config.replica_mode == ReplicaRestoreMode.ONE_REPLICA:
+    if local_plan_config is not None:
+        local_write_plan = _plan_array_write_from_sharding(path, shape, dtype.itemsize, sharding, local_plan_config)
+        staging_sharding = _replica_staging_sharding(sharding, shape)
+    elif config.replica_mode == ReplicaRestoreMode.ONE_REPLICA:
         staging_sharding = _replica_staging_sharding(sharding, shape)
     replica_count = _replica_count(staging_sharding) if staging_sharding is not None else 1
     temporary_bytes = max_read_bytes
@@ -1871,17 +2482,18 @@ async def _leaf_read_plan(
         temporary_bytes=temporary_bytes * len(sharding.addressable_devices),
         staging_sharding=staging_sharding,
         replica_count=replica_count,
+        local_write_plan=local_write_plan,
     )
 
 
 async def _read_store_shard(plan: _LeafReadPlan, index, host_array: np.ndarray) -> int:
-    """Read one shard into host memory and return the TensorStore bytes fetched."""
+    """Read one shard (or sub-shard slice) into host memory and return TensorStore bytes fetched."""
     requested_domain = ts.IndexTransform(input_shape=plan.shape)[index].domain
     restricted_domain = plan.store.domain.intersect(requested_domain)
     if plan.store.dtype.numpy_dtype == plan.dtype:
         destination = host_array
     else:
-        destination = np.empty(plan.shard_shape, dtype=plan.store.dtype.numpy_dtype)
+        destination = np.empty(host_array.shape, dtype=plan.store.dtype.numpy_dtype)
     await ts.array(destination)[ts.d[:].translate_to[requested_domain.origin]][restricted_domain].write(
         plan.store[restricted_domain]
     )
@@ -1894,6 +2506,15 @@ async def _stage_leaf(plan: _LeafReadPlan) -> tuple[jax.Array, int]:
     target_indices = plan.sharding.addressable_devices_indices_map(plan.shape)
     staging_sharding = plan.staging_sharding
     replica_indices_by_device = {}
+    replica_id_by_device: dict[jax.Device, int] = {}
+    if plan.local_write_plan is not None:
+        seen_per_index: dict[tuple, int] = {}
+        for dev, idx in plan.sharding.devices_indices_map(plan.shape).items():
+            key = _hashable_index(idx)
+            rid = seen_per_index.get(key, 0)
+            seen_per_index[key] = rid + 1
+            replica_id_by_device[dev] = rid
+
     if staging_sharding is None:
         local_shape = plan.shard_shape
         output_shape = plan.shape
@@ -1908,19 +2529,47 @@ async def _stage_leaf(plan: _LeafReadPlan) -> tuple[jax.Array, int]:
         assert local_shape == (1, *plan.shard_shape)
 
     async def stage_shard(device: jax.Device, index, replica_index) -> tuple[jax.Array, int]:
-        reader = True
-        if replica_index is not None:
-            assert isinstance(replica_index, slice)
-            replica_start = replica_index.start or 0
-            assert replica_index.stop - replica_start == 1
-            shard_key = f"{plan.path}:{_hashable_index(index)!r}".encode()
-            reader = replica_start == zlib.crc32(shard_key) % plan.replica_count
-
         host_array = np.zeros(local_shape, dtype=plan.dtype)
+        destination = host_array if staging_sharding is None else host_array.reshape(plan.shard_shape)
         store_bytes = 0
-        if reader:
-            destination = host_array if staging_sharding is None else host_array.reshape(plan.shard_shape)
-            store_bytes = await _read_store_shard(plan, index, destination)
+
+        if plan.local_write_plan is not None and staging_sharding is not None:
+            # Sharded Local NVMe Tier 1 restore: each replica reads only the exact slice it wrote
+            # during save, then _replica_reducer sums bytewise across replica_axes.
+            wp = plan.local_write_plan
+            rid = replica_id_by_device[device]
+            if plan.shape == ():
+                if jax.process_index() == 0 and rid == 0:
+                    store_bytes = await _read_store_shard(plan, index, destination)
+            elif wp.split_axis is None:
+                if rid == wp.writer_replica:
+                    store_bytes = await _read_store_shard(plan, index, destination)
+            elif rid < wp.write_replicas:
+                axis = wp.split_axis
+                local_start = rid * wp.block
+                local_limit = local_start + wp.block
+                global_start = (index[axis].start or 0) + local_start
+                read_index = (
+                    index[:axis] + (slice(global_start, global_start + wp.block),) + index[axis + 1 :]
+                )
+                dest_slice = (
+                    (slice(None),) * axis
+                    + (slice(local_start, local_limit),)
+                    + (slice(None),) * (len(plan.shape) - axis - 1)
+                )
+                store_bytes = await _read_store_shard(plan, read_index, destination[dest_slice])
+        else:
+            reader = True
+            if replica_index is not None:
+                assert isinstance(replica_index, slice)
+                replica_start = replica_index.start or 0
+                assert replica_index.stop - replica_start == 1
+                shard_key = f"{plan.path}:{_hashable_index(index)!r}".encode()
+                reader = replica_start == zlib.crc32(shard_key) % plan.replica_count
+
+            if reader:
+                store_bytes = await _read_store_shard(plan, index, destination)
+
         target = SingleDeviceSharding(device, memory_kind=output_sharding.memory_kind)
         array = jax.device_put(host_array, target)
         array.block_until_ready()
@@ -1976,6 +2625,8 @@ def _deserialize_leaves(
     shardings: list[Sharding],
     tensorstore_specs: list[dict],
     config: TensorStoreReadConfig,
+    *,
+    local_plan_config: TensorStoreWriteConfig | None = None,
 ) -> list:
     """Restore leaves into their requested shardings and memory kinds."""
     context = _tensorstore_read_context(config)
@@ -1983,7 +2634,14 @@ def _deserialize_leaves(
     async def read_all():
         plans = await asyncio.gather(
             *(
-                _leaf_read_plan(path, sharding, spec, context=context, config=config)
+                _leaf_read_plan(
+                    path,
+                    sharding,
+                    spec,
+                    context=context,
+                    config=config,
+                    local_plan_config=local_plan_config,
+                )
                 for path, sharding, spec in zip(paths, shardings, tensorstore_specs)
             )
         )
@@ -2032,15 +2690,23 @@ def _restore_ocdbt(
     leaf_key_paths,
     read_config: TensorStoreReadConfig,
     allow_missing: bool,
+    *,
+    manifest: CheckpointManifest | None = None,
+    local_plan_config: TensorStoreWriteConfig | None = None,
 ) -> tuple[list, list[int]]:
-    """Restore arrays from an OCDBT checkpoint."""
-    manifest = read_manifest(checkpoint_root)
+    """Restore arrays from a manifest-backed (OCDBT or direct zarr3) or legacy OCDBT checkpoint."""
+    if manifest is None:
+        manifest = read_manifest(checkpoint_root)
     if manifest is not None:
         # Listing the kvstore walks every chunk key.
         present = manifest.array_paths
+        entries_by_path = {entry.path: entry for entry in manifest.arrays}
+        kvstore_driver = manifest.kvstore_driver
     else:
         keys = asyncio.run(_list_ocdbt_keys(checkpoint_root))
         present = {key[: -len("/zarr.json")] for key in keys if key.endswith("/zarr.json")}
+        entries_by_path = {}
+        kvstore_driver = KVSTORE_DRIVER
 
     paths_to_load = []
     indices_to_load = []
@@ -2064,22 +2730,57 @@ def _restore_ocdbt(
     if missing_paths:
         if not allow_missing:
             raise FileNotFoundError(
-                f"Missing {len(missing_paths)} arrays in OCDBT checkpoint {checkpoint_root}: {missing_paths}."
+                f"Missing {len(missing_paths)} arrays in checkpoint {checkpoint_root}: {missing_paths}."
                 f" The checkpoint holds {sorted(present)}"
             )
         else:
-            to_log = f"Several keys were missing from the OCDBT checkpoint {checkpoint_root}:"
+            to_log = f"Several keys were missing from the checkpoint {checkpoint_root}:"
             leaf_paths = jtu.tree_leaves(leaf_key_paths, is_leaf=_is_named_or_none)
             for i in missing_indices:
                 to_log += f"\n  - {leaf_paths[i]}"
             logger.warning(to_log)
 
+    # For multi-bucket striped S3 checkpoints, interleave arrays round-robin across buckets so
+    # every read batch saturates all buckets concurrently instead of stalling on one bucket.
+    if kvstore_driver == DIRECT_KVSTORE_DRIVER and is_s3_uri(checkpoint_root) and entries_by_path:
+        buckets_present = {
+            entries_by_path[p].bucket for p in paths_to_load if p in entries_by_path and entries_by_path[p].bucket
+        }
+        if len(buckets_present) > 1:
+            by_bucket: dict[str, list[tuple[str, int, Any]]] = {}
+            for p, idx, sh in zip(paths_to_load, indices_to_load, shardings_to_load):
+                b = (entries_by_path[p].bucket if p in entries_by_path else None) or ""
+                by_bucket.setdefault(b, []).append((p, idx, sh))
+            ordered_buckets = sorted(by_bucket)
+            interleaved: list[tuple[str, int, Any]] = []
+            pos = 0
+            while len(interleaved) < len(paths_to_load):
+                for b in ordered_buckets:
+                    items = by_bucket[b]
+                    if pos < len(items):
+                        interleaved.append(items[pos])
+                pos += 1
+            paths_to_load = [t[0] for t in interleaved]
+            indices_to_load = [t[1] for t in interleaved]
+            shardings_to_load = [t[2] for t in interleaved]
+
     tspecs_to_load = []
     for path in paths_to_load:
-        spec = _create_ocdbt_spec(checkpoint_root, path)
+        if kvstore_driver == DIRECT_KVSTORE_DRIVER:
+            entry = entries_by_path.get(path)
+            bucket_override = entry.bucket if entry is not None and is_s3_uri(checkpoint_root) else None
+            spec = _create_direct_spec(checkpoint_root, path, bucket_override=bucket_override)
+        else:
+            spec = _create_ocdbt_spec(checkpoint_root, path)
         tspecs_to_load.append(spec)
 
-    deser_leaves = _deserialize_leaves(paths_to_load, shardings_to_load, tspecs_to_load, read_config)
+    deser_leaves = _deserialize_leaves(
+        paths_to_load,
+        shardings_to_load,
+        tspecs_to_load,
+        read_config,
+        local_plan_config=local_plan_config,
+    )
     return deser_leaves, indices_to_load
 
 
@@ -2145,6 +2846,8 @@ def tree_deserialize_leaves_tensorstore(
     supply the shardings. ``allow_missing`` keeps absent leaves as they are.
     """
     read_config = read_config or TensorStoreReadConfig()
+    checkpoint_dir_str = str(checkpoint_dir)
+    ensure_s3_fsspec_configured(checkpoint_dir_str)
 
     # Pre-charge the cross-region budget from the exemplar pytree, an upper bound under
     # `allow_missing=True`. See the save path.
@@ -2153,7 +2856,7 @@ def tree_deserialize_leaves_tensorstore(
         for leaf in jtu.tree_leaves(pytree, is_leaf=_is_named_or_none)
         if leaf is not None
     )
-    record_transfer(estimated_bytes, checkpoint_dir)
+    record_transfer(estimated_bytes, checkpoint_dir_str)
 
     shardings: PyTree[Optional[Sharding]] = jtu.tree_map(
         partial(_sharding_from_leaf, axis_mapping=axis_mapping, mesh=mesh), pytree, is_leaf=_is_named_or_none
@@ -2171,42 +2874,94 @@ def tree_deserialize_leaves_tensorstore(
     real_indices = [i for i, x in enumerate(shardings_leaves) if x is not None]
 
     # The checkpoint code has munged our paths to add the subpath in explicitly to the `checkpoint_dir`.
-    # For OCDBT, we need to determine the actual root and then adjust the requests tensor paths accordingly.
-    def find_checkpoint_root(path):
-        """Find the checkpoint root by looking for metadata.json"""
-        current = path
+    # For OCDBT/manifest checkpoints, determine the actual root and adjust requested tensor paths.
+    def find_checkpoint_root(path: str) -> str:
+        """Find the checkpoint root by looking for metadata.json (or Tier 1/2 cache roots)."""
+        current = path.rstrip("/")
         while current and current != os.path.dirname(current):
+            if read_config.local_cache_path is not None and os.path.isfile(
+                os.path.join(local_cache_dir_for(read_config.local_cache_path, current), "manifest.json")
+            ):
+                return current
+            if read_config.nfs_staging_path is not None and os.path.isfile(
+                os.path.join(nfs_staging_dir_for(read_config.nfs_staging_path, current), "metadata.json")
+            ):
+                return current
             metadata_path = prefix_join(current, "metadata.json")
             if StoragePath(metadata_path).exists():
                 return current
             current = os.path.dirname(current)
         return path  # fallback to original path
 
-    checkpoint_root = find_checkpoint_root(checkpoint_dir)
-    manifest = read_manifest(checkpoint_root)
-    if manifest is not None:
-        if manifest.array_driver != ARRAY_DRIVER:
-            raise ValueError(
-                f"Checkpoint {checkpoint_root} stores arrays with the {manifest.array_driver!r} driver, "
-                f"but this build of levanter reads {ARRAY_DRIVER!r}."
-            )
-        is_ocdbt_checkpoint = manifest.kvstore_driver == KVSTORE_DRIVER
-    else:
-        # A manifest-less checkpoint predates the manifest. Sniff the OCDBT database itself.
-        is_ocdbt_checkpoint = StoragePath(prefix_join(checkpoint_root, "manifest.ocdbt")).exists()
+    checkpoint_root = find_checkpoint_root(checkpoint_dir_str)
+    subpath = os.path.relpath(checkpoint_dir_str.rstrip("/"), start=checkpoint_root.rstrip("/"))
+    adjusted_paths = [os.path.join(subpath, p) for p in paths] if subpath != "." else paths
 
-    if is_ocdbt_checkpoint:
-        subpath = os.path.relpath(checkpoint_dir, start=find_checkpoint_root(checkpoint_dir))
-        if subpath != ".":
-            logger.info("Adjusting paths for OCDBT checkpoint with subpath: %s", subpath)
-            paths = [os.path.join(subpath, p) for p in paths]
+    # 3-tier smart restore: Tier 1 (Local NVMe) -> Tier 2 (Shared NFS) -> Tier 3 (Primary / S3)
+    local_dir = local_cache_ready_on_all_ranks(read_config.local_cache_path, checkpoint_root)
+    nfs_dir = (
+        None if local_dir is not None else nfs_checkpoint_ready_on_all_ranks(read_config.nfs_staging_path, checkpoint_root)
+    )
+
+    if local_dir is not None:
+        local_meta = read_local_shard_metadata(local_dir) or {}
+        plan_cfg = TensorStoreWriteConfig(**local_meta.get("write_plan_config", {}))
+        local_manifest = read_manifest(local_dir)
+        logger.info("Restoring checkpoint %s from Tier 1 (Local NVMe cache %s)", checkpoint_root, local_dir)
         deser_leaves, indices_to_load = _restore_ocdbt(
-            checkpoint_root, paths, real_indices, shardings_leaves, leaf_key_paths, read_config, allow_missing
+            local_dir,
+            adjusted_paths,
+            real_indices,
+            shardings_leaves,
+            leaf_key_paths,
+            read_config,
+            allow_missing,
+            manifest=local_manifest,
+            local_plan_config=plan_cfg,
+        )
+    elif nfs_dir is not None:
+        nfs_manifest = read_manifest(nfs_dir)
+        logger.info("Restoring checkpoint %s from Tier 2 (Shared NFS %s)", checkpoint_root, nfs_dir)
+        deser_leaves, indices_to_load = _restore_ocdbt(
+            nfs_dir,
+            adjusted_paths,
+            real_indices,
+            shardings_leaves,
+            leaf_key_paths,
+            read_config,
+            allow_missing,
+            manifest=nfs_manifest,
         )
     else:
-        deser_leaves, indices_to_load = _restore_old_ts(
-            checkpoint_dir, paths, real_indices, shardings_leaves, leaf_key_paths, read_config, allow_missing
-        )
+        manifest = read_manifest(checkpoint_root)
+        if manifest is not None:
+            if manifest.array_driver != ARRAY_DRIVER:
+                raise ValueError(
+                    f"Checkpoint {checkpoint_root} stores arrays with the {manifest.array_driver!r} driver, "
+                    f"but this build of levanter reads {ARRAY_DRIVER!r}."
+                )
+            is_manifest_checkpoint = manifest.kvstore_driver in (KVSTORE_DRIVER, DIRECT_KVSTORE_DRIVER)
+        else:
+            # A manifest-less checkpoint predates the manifest. Sniff the OCDBT database itself.
+            is_manifest_checkpoint = StoragePath(prefix_join(checkpoint_root, "manifest.ocdbt")).exists()
+
+        if is_manifest_checkpoint:
+            if subpath != ".":
+                logger.info("Adjusting paths for checkpoint with subpath: %s", subpath)
+            deser_leaves, indices_to_load = _restore_ocdbt(
+                checkpoint_root,
+                adjusted_paths,
+                real_indices,
+                shardings_leaves,
+                leaf_key_paths,
+                read_config,
+                allow_missing,
+                manifest=manifest,
+            )
+        else:
+            deser_leaves, indices_to_load = _restore_old_ts(
+                checkpoint_dir_str, paths, real_indices, shardings_leaves, leaf_key_paths, read_config, allow_missing
+            )
 
     # now we need to recreate the original structure
     out_leaves = jax.tree.leaves(pytree, is_leaf=_is_named_or_none)

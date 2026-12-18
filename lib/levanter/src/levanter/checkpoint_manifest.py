@@ -34,6 +34,8 @@ class CheckpointArray(BaseModel):
     dtype: str
     chunk_shape: tuple[int, ...]
     """The zarr3 write-chunk grid. Divides each writer's slice, so writers never share a chunk."""
+    bucket: str | None = None
+    """Optional S3 bucket override when arrays are striped across multiple buckets."""
 
 
 class CheckpointManifest(BaseModel):

@@ -40,6 +40,15 @@ from rigging.filesystem.storage_path import StoragePath, prefix_join
 from rigging.fsutil.deletion import delete_prefix
 
 from levanter._debug_logging import flush_debug_output
+from levanter.checkpoint_s3 import (
+    RemoteCheckpointArchiver,
+    delete_s3_checkpoint_with_stripes,
+    ensure_s3_fsspec_configured,
+    is_s3_uri,
+    local_cache_ready_on_all_ranks,
+    nfs_checkpoint_ready_on_all_ranks,
+    nfs_staging_dir_for,
+)
 from levanter.tensorstore_serialization import (
     TensorStoreReadConfig,
     TensorStoreWriteConfig,
@@ -476,6 +485,7 @@ class Checkpointer:
         keep_last_temporary_checkpoints: int = 1,
         debug: CheckpointDebugConfig | None = None,
         write_config: TensorStoreWriteConfig | None = None,
+        read_config: TensorStoreReadConfig | None = None,
         metadata: Mapping[str, Any] | None = None,
     ):
         """
@@ -519,10 +529,17 @@ class Checkpointer:
         self.keep_last_temporary_checkpoints = keep_last_temporary_checkpoints
         self.debug = debug or CheckpointDebugConfig()
         self.write_config = write_config or TensorStoreWriteConfig()
+        self.read_config = read_config or TensorStoreReadConfig()
         self.metadata = metadata
         self._temporary_checkpoints = []
         self._checkpoint_request_lock = threading.Lock()
         self._requested_retention: CheckpointRetention | None = None
+        self._s3_archiver: RemoteCheckpointArchiver | None = (
+            RemoteCheckpointArchiver() if self.write_config.nfs_staging_path is not None else None
+        )
+        ensure_s3_fsspec_configured(self.base_path)
+        if self.temporary_base_path is not None:
+            ensure_s3_fsspec_configured(self.temporary_base_path)
 
         # ensure that the step_policies are sorted. We could sort, but instead we'll just insist that they are sorted
         # since it's probably a typo if they aren't
@@ -563,8 +580,15 @@ class Checkpointer:
         *,
         axis_mapping: Optional[haliax.partitioning.ResourceMapping] = None,
         mesh: Optional[haliax.partitioning.Mesh] = None,
+        read_config: TensorStoreReadConfig | None = None,
     ) -> M:
-        return load_checkpoint(state, checkpoint_path, axis_mapping=axis_mapping, mesh=mesh)
+        return load_checkpoint(
+            state,
+            checkpoint_path,
+            axis_mapping=axis_mapping,
+            mesh=mesh,
+            read_config=read_config or self.read_config,
+        )
 
     def load_model(
         self,
@@ -803,6 +827,8 @@ class Checkpointer:
 
     def wait_until_finished(self):
         self._manager.wait_until_finished()
+        if self._s3_archiver is not None:
+            self._s3_archiver.wait_until_finished()
         if jax.process_index() == 0:
             while self._checkpoint_being_removed is not None or not self._async_checkpoint_remover_queue.empty():
                 time.sleep(0.2)
@@ -813,6 +839,8 @@ class Checkpointer:
         if self._last_save_step != step or not self._last_save_permanent:
             self.on_step(tree=tree, step=step, force=True)
             self._manager.wait_until_finished()
+        if self._s3_archiver is not None:
+            self._s3_archiver.wait_until_finished()
 
     def _rm_checkpoint(self, checkpoint):
         if jax.process_index() == 0:
@@ -839,7 +867,10 @@ class Checkpointer:
                     raise RuntimeError(f"Checkpoint metadata marker still exists after removal: {metadata_path}")
             if StoragePath(cp_url).scheme in _OBJECT_STORE_SCHEMES:
                 try:
-                    delete_prefix(cp_url)
+                    if is_s3_uri(cp_url) and self.write_config.s3_data_buckets:
+                        delete_s3_checkpoint_with_stripes(cp_url, self.write_config.s3_data_buckets)
+                    else:
+                        delete_prefix(cp_url)
                 except FileNotFoundError:
                     pass
                 fs.invalidate_cache(plain_path)
@@ -878,6 +909,7 @@ class Checkpointer:
             debug=self.debug,
             write_config=self.write_config,
             metadata={**(self.metadata or {}), **(metadata or {})} or None,
+            s3_archiver=self._s3_archiver,
         )
         self._last_save_step = step
         self._last_save_permanent = not is_temporary
@@ -902,6 +934,7 @@ def save_checkpoint(
     debug: CheckpointDebugConfig | None = None,
     write_config: TensorStoreWriteConfig | None = None,
     metadata: Mapping[str, Any] | None = None,
+    s3_archiver: RemoteCheckpointArchiver | None = None,
 ):
     """
     Save a checkpoint to a given path using TensorStore with OCDBT.
@@ -926,6 +959,7 @@ def save_checkpoint(
         metadata = json.loads(json.dumps(dict(metadata), allow_nan=False))
     step = int(step)
     checkpoint_path = str(checkpoint_path)
+    ensure_s3_fsspec_configured(checkpoint_path)
     checkpoint_debug = debug or CheckpointDebugConfig()
     logger.info(f"Saving checkpoint to {checkpoint_path} for step {step}")
     progress_logger: _CheckpointProgressLogger | None = None
@@ -943,19 +977,35 @@ def save_checkpoint(
         )
         progress_logger.start()
 
-    fs: AbstractFileSystem
-    fs, plain_path = _get_fs_and_plain_path(checkpoint_path)
-    fs.makedirs(plain_path, exist_ok=True)
+    if not is_s3_uri(checkpoint_path):
+        fs: AbstractFileSystem
+        fs, plain_path = _get_fs_and_plain_path(checkpoint_path)
+        fs.makedirs(plain_path, exist_ok=True)
     if progress_logger is not None:
         progress_logger.set_phase("filesystem_ready")
+
+    is_path3_nfs_to_s3 = (
+        is_s3_uri(checkpoint_path) and write_config is not None and write_config.nfs_staging_path is not None
+    )
+    nfs_dir = (
+        nfs_staging_dir_for(write_config.nfs_staging_path, checkpoint_path)
+        if is_path3_nfs_to_s3 and write_config is not None and write_config.nfs_staging_path is not None
+        else None
+    )
 
     def my_callback():
         if progress_logger is not None:
             progress_logger.set_phase("metadata_write")
         status = "completed"
         try:
-            _save_metadata(checkpoint_path, step, is_temporary, metadata)
-            logger.info(f"Saved checkpoint to {checkpoint_path} for step {step}")
+            if is_path3_nfs_to_s3 and nfs_dir is not None:
+                _save_metadata(nfs_dir, step, is_temporary, metadata)
+                if write_config is not None and write_config.nfs_staging_wait_for_s3:
+                    _save_metadata(checkpoint_path, step, is_temporary, metadata)
+                logger.info(f"Saved Tier 2 (NFS) checkpoint to {nfs_dir} (archiving to {checkpoint_path}) for step {step}")
+            else:
+                _save_metadata(checkpoint_path, step, is_temporary, metadata)
+                logger.info(f"Saved checkpoint to {checkpoint_path} for step {step}")
 
             if commit_callback is not None:
                 commit_callback()
@@ -965,6 +1015,10 @@ def save_checkpoint(
         finally:
             if progress_logger is not None:
                 progress_logger.finish(status)
+
+    on_s3_archived: Optional[Callable[[], None]] = None
+    if is_path3_nfs_to_s3 and write_config is not None and not write_config.nfs_staging_wait_for_s3:
+        on_s3_archived = lambda: _save_metadata(checkpoint_path, step, is_temporary, metadata)
 
     tree = equinox.filter(tree, lambda x: is_jax_array_like(x) or isinstance(x, (int, float, bool, complex)))
 
@@ -993,6 +1047,8 @@ def save_checkpoint(
             debug_checkpointer=checkpoint_debug.enabled,
             debug_log_flush=flush_debug_output if checkpoint_debug.flush_logs else None,
             write_config=write_config,
+            s3_archiver=s3_archiver,
+            on_s3_archived=on_s3_archived,
         )
     except Exception:
         if progress_logger is not None:
@@ -1062,11 +1118,19 @@ def load_checkpoint(
 
     """
     checkpoint_path = str(checkpoint_path)
+    ensure_s3_fsspec_configured(checkpoint_path)
 
     if is_in_jit():
         logger.warning("Loading checkpoint in jit. This is not recommended and probably won't work.")
 
-    if not StoragePath(checkpoint_path).exists():
+    cached_hit = (
+        read_config is not None
+        and (
+            local_cache_ready_on_all_ranks(read_config.local_cache_path, checkpoint_path) is not None
+            or nfs_checkpoint_ready_on_all_ranks(read_config.nfs_staging_path, checkpoint_path) is not None
+        )
+    )
+    if not cached_hit and not StoragePath(checkpoint_path).exists():
         raise FileNotFoundError(f"Could not find checkpoint at {checkpoint_path}")
 
     logger.info(f"Loading checkpoint from {checkpoint_path}")
@@ -1410,6 +1474,8 @@ class CheckpointerConfig:
     """Checkpoint-path diagnostics. Disabled by default."""
     write: TensorStoreWriteConfig = field(default_factory=TensorStoreWriteConfig)
     """How a save divides work across the processes holding the state."""
+    read: TensorStoreReadConfig = field(default_factory=TensorStoreReadConfig)
+    """How a restore reads checkpoints across tiers (Local NVMe -> Shared NFS -> S3)."""
 
     def expanded_path(self, run_id) -> str:
         if self.append_run_id_to_base_path:
@@ -1435,6 +1501,7 @@ class CheckpointerConfig:
             keep_last_temporary_checkpoints=self.keep_last_temporary_checkpoints,
             debug=self.debug,
             write_config=self.write,
+            read_config=self.read,
             metadata=metadata,
         )
 
@@ -1448,6 +1515,8 @@ class CheckpointerConfig:
             self.debug = CheckpointDebugConfig(**self.debug)
         if isinstance(self.write, dict):
             self.write = TensorStoreWriteConfig(**self.write)
+        if isinstance(self.read, dict):
+            self.read = TensorStoreReadConfig(**self.read)
         if self.keep_last_temporary_checkpoints < 0:
             raise ValueError("keep_last_temporary_checkpoints must be non-negative")
 

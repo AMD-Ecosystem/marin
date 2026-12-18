@@ -138,6 +138,31 @@ class HostMemorySnapshot(_OneShot):
         return _host_view(data)
 
 
+_DISK_WRITE_CHUNK_BYTES = 16 * 1024**2
+
+
+def _write_host_array_to_file(host: np.ndarray, path: str) -> None:
+    """Write ``host`` in C order while releasing the GIL for contiguous non-scalar buffers."""
+    if host.size == 0 or host.ndim == 0 or not host.flags.c_contiguous:
+        # tofile writes C order whatever the layout; ascontiguousarray would also turn a scalar into shape (1,).
+        host.tofile(path)
+        return
+    # Reinterpret raw bytes via uint8 so custom dtypes (bfloat16, fp8) support zero-copy memoryviews.
+    raw = memoryview(host.reshape(-1).view(np.uint8))
+    total = len(raw)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        offset = 0
+        while offset < total:
+            end = min(offset + _DISK_WRITE_CHUNK_BYTES, total)
+            written = os.write(fd, raw[offset:end])
+            if written <= 0:
+                raise OSError(f"short write to {path} at offset {offset}")
+            offset += written
+    finally:
+        os.close(fd)
+
+
 class LocalDiskSnapshot(_OneShot):
     def __init__(self, path: str):
         super().__init__()
@@ -147,8 +172,7 @@ class LocalDiskSnapshot(_OneShot):
 
     def put(self, data: HostData) -> None:
         host = _host_view(data)
-        # tofile writes C order whatever the layout; ascontiguousarray would also turn a scalar into shape (1,).
-        host.tofile(self.path)
+        _write_host_array_to_file(host, self.path)
         self._shape, self._dtype = host.shape, host.dtype
         self._ready.set()
 
