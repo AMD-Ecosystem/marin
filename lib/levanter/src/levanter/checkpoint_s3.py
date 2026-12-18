@@ -198,7 +198,7 @@ def prune_local_cache(cache_root: str, keep: int, *, preserve_dir: str | None = 
         shutil.rmtree(path, ignore_errors=True)
 
 
-def make_s3_client(*, max_pool_connections: int = 64):
+def make_s3_client(*, max_pool_connections: int = 64, virtual_hosted: bool = True):
     """Build a botocore S3 client configured from standard AWS_* environment variables."""
     endpoint = os.environ.get("AWS_ENDPOINT_URL")
     region = os.environ.get("AWS_DEFAULT_REGION") or os.environ.get("AWS_REGION") or "us-east-1"
@@ -208,6 +208,9 @@ def make_s3_client(*, max_pool_connections: int = 64):
         connect_timeout=30,
         read_timeout=180,
         retries={"max_attempts": 5, "mode": "standard"},
+        # Virtual-hosted addressing gives each bucket its own DNS host / TLS connection pool
+        # and avoids per-host path-style throttling on multi-bucket Ceph RGW / Vultr S3.
+        s3={"addressing_style": "virtual"} if virtual_hosted else {},
         # Prevent botocore >=1.36 from sending `Content-Encoding: aws-chunked`, which Ceph RGW
         # echoes back on GET and causes TensorStore's libcurl client to fail with CURL error 61.
         request_checksum_calculation="when_required",
@@ -336,78 +339,101 @@ def upload_files_to_s3(
 ) -> tuple[int, float]:
     """Upload ``(rel_path, abs_path)`` pairs to ``target_s3_dir`` in parallel.
 
+    When arrays are striped across multiple S3 buckets, each bucket runs with its own dedicated
+    virtual-hosted client and worker pool concurrently so all buckets saturate simultaneously.
+
     Returns ``(total_bytes_uploaded, elapsed_seconds)``.
     """
     primary_bucket, prefix = parse_s3_uri(target_s3_dir)
     if not files:
         return 0, 0.0
-    client = make_s3_client(max_pool_connections=max(concurrency * 2, 64))
     started = time.perf_counter()
 
-    # Upload larger files first to minimize tail stragglers at the end of the wave.
-    ordered = sorted(files, key=lambda item: os.path.getsize(item[1]), reverse=True)
-    # Use a dedicated nested executor only when a single file exceeds multipart_threshold and concurrency > 1.
-    has_large = any(os.path.getsize(p) > multipart_threshold for _, p in ordered)
-    part_workers = min(8, concurrency) if has_large else 0
-
-    def upload_one(item: tuple[str, str]) -> int:
-        rel_path, abs_path = item
+    by_bucket: dict[str, list[tuple[str, str]]] = {}
+    for rel_path, abs_path in files:
         bucket = _bucket_for_rel_path(rel_path, primary_bucket, array_bucket_map)
-        key = f"{prefix}/{rel_path}" if prefix else rel_path
-        part_ex = concurrent.futures.ThreadPoolExecutor(max_workers=part_workers) if part_workers > 1 else None
-        try:
-            return _upload_file_to_s3(
-                client,
-                abs_path,
-                bucket,
-                key,
-                multipart_threshold=multipart_threshold,
-                part_bytes=part_bytes,
-                part_executor=part_ex,
-                evict_page_cache=evict_page_cache,
-            )
-        finally:
-            if part_ex is not None:
-                part_ex.shutdown(wait=True)
+        by_bucket.setdefault(bucket, []).append((rel_path, abs_path))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
-        sizes = list(ex.map(upload_one, ordered))
+    num_buckets = len(by_bucket)
+    workers_per_bucket = max(4, min(16, (concurrency + num_buckets - 1) // num_buckets))
+
+    def upload_bucket(bucket: str, bucket_files: list[tuple[str, str]]) -> int:
+        # Largest-first within each bucket minimizes tail stragglers.
+        ordered = sorted(bucket_files, key=lambda item: os.path.getsize(item[1]), reverse=True)
+        client = make_s3_client(max_pool_connections=max(workers_per_bucket * 2, 32), virtual_hosted=True)
+        has_large = any(os.path.getsize(p) > multipart_threshold for _, p in ordered)
+        part_workers = min(8, workers_per_bucket) if has_large else 0
+
+        def upload_one(item: tuple[str, str]) -> int:
+            rel_path, abs_path = item
+            key = f"{prefix}/{rel_path}" if prefix else rel_path
+            part_ex = concurrent.futures.ThreadPoolExecutor(max_workers=part_workers) if part_workers > 1 else None
+            try:
+                return _upload_file_to_s3(
+                    client,
+                    abs_path,
+                    bucket,
+                    key,
+                    multipart_threshold=multipart_threshold,
+                    part_bytes=part_bytes,
+                    part_executor=part_ex,
+                    evict_page_cache=evict_page_cache,
+                )
+            finally:
+                if part_ex is not None:
+                    part_ex.shutdown(wait=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers_per_bucket) as ex:
+            return sum(ex.map(upload_one, ordered))
+
+    if num_buckets == 1:
+        only_bucket, only_files = next(iter(by_bucket.items()))
+        total_bytes = upload_bucket(only_bucket, only_files)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_buckets) as bucket_ex:
+            futures = [bucket_ex.submit(upload_bucket, b, bfiles) for b, bfiles in by_bucket.items()]
+            total_bytes = sum(f.result() for f in futures)
+
     elapsed = time.perf_counter() - started
-    return sum(sizes), elapsed
+    return total_bytes, elapsed
 
 
 def copy_files_to_nfs(
     files: Sequence[tuple[str, str]],
     target_nfs_dir: str,
     *,
-    concurrency: int = 16,
+    concurrency: int = 32,
     evict_source_cache: bool = False,
 ) -> tuple[int, float]:
-    """Copy ``(rel_path, abs_path)`` pairs from local NVMe into a shared NFS directory in parallel."""
+    """Copy ``(rel_path, abs_path)`` pairs from local NVMe into a shared NFS directory in parallel.
+
+    Uses kernel zero-copy ``shutil.copyfile`` (``copy_file_range``/``sendfile`` on Linux) and
+    writes directly to disjoint chunk destinations (readers only discover the checkpoint after
+    ``metadata.json`` is atomically renamed into place last).
+    """
     if not files:
         return 0, 0.0
     started = time.perf_counter()
     os.makedirs(target_nfs_dir, exist_ok=True)
-    # Pre-create parent directories once to avoid redundant stat/mkdir races across threads.
+    # Pre-create parent directories once to avoid redundant stat/mkdir RPCs across threads.
     parents = {os.path.dirname(os.path.join(target_nfs_dir, rel)) for rel, _ in files}
     for parent in sorted(parents):
         os.makedirs(parent, exist_ok=True)
+
+    # Copy largest files first to minimize tail stragglers across NFS worker threads.
+    ordered = sorted(files, key=lambda item: os.path.getsize(item[1]), reverse=True)
 
     def copy_one(item: tuple[str, str]) -> int:
         rel_path, src_path = item
         dst_path = os.path.join(target_nfs_dir, rel_path)
         size = os.path.getsize(src_path)
-        # Write via a process-unique temp file and atomic rename so readers never see partial files.
-        tmp_path = f"{dst_path}.tmp.{socket.gethostname()}.{os.getpid()}.{threading.get_ident()}"
-        with open(src_path, "rb") as src, open(tmp_path, "wb") as dst:
-            shutil.copyfileobj(src, dst, length=4 * 1024**2)
-        os.replace(tmp_path, dst_path)
+        shutil.copyfile(src_path, dst_path)
         if evict_source_cache:
             drop_page_cache(src_path)
         return size
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
-        sizes = list(ex.map(copy_one, files))
+        sizes = list(ex.map(copy_one, ordered))
     return sum(sizes), time.perf_counter() - started
 
 

@@ -229,7 +229,7 @@ def _run_mode(
             s3_data_buckets=used_stripes,
         )
         read_cfg_cold = TensorStoreReadConfig(
-            max_in_flight_bytes=32 * 1024**3,
+            max_in_flight_bytes=64 * 1024**3,
             request_concurrency=64,
             s3_request_concurrency=32,
             replica_mode=ReplicaRestoreMode.ONE_REPLICA,
@@ -276,7 +276,7 @@ def _run_mode(
         )
         read_cfg_warm_nfs = None
         read_cfg_cold = TensorStoreReadConfig(
-            max_in_flight_bytes=32 * 1024**3,
+            max_in_flight_bytes=64 * 1024**3,
             request_concurrency=64,
             s3_request_concurrency=32,
             replica_mode=ReplicaRestoreMode.ONE_REPLICA,
@@ -290,7 +290,7 @@ def _run_mode(
             local_cache_path=nvme_cache,
             local_cache_keep=2,
             nfs_staging_path=nfs_stage,
-            nfs_copy_concurrency=16,
+            nfs_copy_concurrency=32,
             nfs_staging_wait_for_s3=False,
             s3_upload_concurrency=16,
             s3_multipart_threshold_bytes=16 * 1024**2,
@@ -321,7 +321,7 @@ def _run_mode(
             local_cache_path=nvme_cache,
             local_cache_keep=2,
             nfs_staging_path=nfs_stage,
-            nfs_copy_concurrency=16,
+            nfs_copy_concurrency=32,
             nfs_staging_wait_for_s3=False,
             s3_data_buckets=used_stripes,
             s3_upload_concurrency=32,
@@ -341,7 +341,7 @@ def _run_mode(
             replica_mode=ReplicaRestoreMode.ONE_REPLICA,
         )
         read_cfg_cold = TensorStoreReadConfig(
-            max_in_flight_bytes=32 * 1024**3,
+            max_in_flight_bytes=64 * 1024**3,
             request_concurrency=64,
             s3_request_concurrency=32,
             replica_mode=ReplicaRestoreMode.ONE_REPLICA,

@@ -740,8 +740,8 @@ def _tensorstore_write_context(config: TensorStoreWriteConfig, file_io_locking: 
 def _local_nvme_write_context(config: TensorStoreWriteConfig) -> ts.Context:
     spec = ts_impl._TS_CONTEXT.spec.to_json()
     spec["cache_pool"] = {"total_bytes_limit": config.cache_pool_bytes}
-    spec["data_copy_concurrency"] = {"limit": max(config.data_copy_concurrency, 32)}
-    spec["file_io_concurrency"] = {"limit": max(config.data_copy_concurrency, 32)}
+    spec["data_copy_concurrency"] = {"limit": max(config.data_copy_concurrency, 64)}
+    spec["file_io_concurrency"] = {"limit": max(config.data_copy_concurrency, 64)}
     return ts.Context(spec)
 
 
@@ -2137,8 +2137,26 @@ def _serialize_arrays_staged_to_s3(
                     (uploaded_bytes / 1024**2) / max(upload_s, 1e-9),
                 )
             else:
-                # Path 3: Local NVMe -> Shared NFS -> S3
+                # Path 3: Local NVMe -> Shared NFS -> S3.
+                # When local_dir is retained (Tier 1 NVMe cache), kick off decoupled S3 archival
+                # immediately in parallel with the Tier 2 NFS copy so NFS latency never delays S3!
                 nfs_dir = nfs_staging_dir_for(config.nfs_staging_path, checkpoint_dir)
+                s3_submitted_early = False
+                if keep_local_dir and not config.nfs_staging_wait_for_s3:
+                    archiver = s3_archiver if s3_archiver is not None else get_default_s3_archiver()
+                    archiver.submit(
+                        source_dir=local_dir,
+                        target_s3_dir=checkpoint_dir,
+                        files=files,
+                        array_bucket_map=array_bucket_map or None,
+                        concurrency=config.s3_upload_concurrency,
+                        multipart_threshold=config.s3_multipart_threshold_bytes,
+                        part_bytes=config.s3_multipart_part_bytes,
+                        on_all_ranks_uploaded=on_s3_archived,
+                        evict_page_cache=False,
+                    )
+                    s3_submitted_early = True
+
                 copied_bytes, copy_s = copy_files_to_nfs(
                     files,
                     nfs_dir,
@@ -2154,42 +2172,43 @@ def _serialize_arrays_staged_to_s3(
                     copy_s,
                     (copied_bytes / 1024**2) / max(copy_s, 1e-9),
                 )
-                archive_files = (
-                    files if keep_local_dir else [(rel, os.path.join(nfs_dir, rel)) for rel, _ in files]
-                )
-                if not keep_local_dir:
-                    shutil.rmtree(local_dir, ignore_errors=True)
+                if not s3_submitted_early:
+                    archive_files = (
+                        files if keep_local_dir else [(rel, os.path.join(nfs_dir, rel)) for rel, _ in files]
+                    )
+                    if not keep_local_dir:
+                        shutil.rmtree(local_dir, ignore_errors=True)
 
-                if config.nfs_staging_wait_for_s3:
-                    uploaded_bytes, upload_s = upload_files_to_s3(
-                        archive_files,
-                        checkpoint_dir,
-                        array_bucket_map=array_bucket_map or None,
-                        concurrency=config.s3_upload_concurrency,
-                        multipart_threshold=config.s3_multipart_threshold_bytes,
-                        part_bytes=config.s3_multipart_part_bytes,
-                        evict_page_cache=True,
-                    )
-                    logger.info(
-                        "Path 3 Tier 3 (S3 sync) promotion complete for %s: %.2f GiB in %.2fs (%.1f MiB/s)",
-                        checkpoint_dir,
-                        uploaded_bytes / 1024**3,
-                        upload_s,
-                        (uploaded_bytes / 1024**2) / max(upload_s, 1e-9),
-                    )
-                else:
-                    archiver = s3_archiver if s3_archiver is not None else get_default_s3_archiver()
-                    archiver.submit(
-                        source_dir=local_dir if keep_local_dir else nfs_dir,
-                        target_s3_dir=checkpoint_dir,
-                        files=archive_files,
-                        array_bucket_map=array_bucket_map or None,
-                        concurrency=config.s3_upload_concurrency,
-                        multipart_threshold=config.s3_multipart_threshold_bytes,
-                        part_bytes=config.s3_multipart_part_bytes,
-                        on_all_ranks_uploaded=on_s3_archived,
-                        evict_page_cache=True,
-                    )
+                    if config.nfs_staging_wait_for_s3:
+                        uploaded_bytes, upload_s = upload_files_to_s3(
+                            archive_files,
+                            checkpoint_dir,
+                            array_bucket_map=array_bucket_map or None,
+                            concurrency=config.s3_upload_concurrency,
+                            multipart_threshold=config.s3_multipart_threshold_bytes,
+                            part_bytes=config.s3_multipart_part_bytes,
+                            evict_page_cache=True,
+                        )
+                        logger.info(
+                            "Path 3 Tier 3 (S3 sync) promotion complete for %s: %.2f GiB in %.2fs (%.1f MiB/s)",
+                            checkpoint_dir,
+                            uploaded_bytes / 1024**3,
+                            upload_s,
+                            (uploaded_bytes / 1024**2) / max(upload_s, 1e-9),
+                        )
+                    else:
+                        archiver = s3_archiver if s3_archiver is not None else get_default_s3_archiver()
+                        archiver.submit(
+                            source_dir=local_dir if keep_local_dir else nfs_dir,
+                            target_s3_dir=checkpoint_dir,
+                            files=archive_files,
+                            array_bucket_map=array_bucket_map or None,
+                            concurrency=config.s3_upload_concurrency,
+                            multipart_threshold=config.s3_multipart_threshold_bytes,
+                            part_bytes=config.s3_multipart_part_bytes,
+                            on_all_ranks_uploaded=on_s3_archived,
+                            evict_page_cache=True,
+                        )
 
             promise.set_result(None)
         except BaseException as exc:
