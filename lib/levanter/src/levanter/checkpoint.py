@@ -1002,7 +1002,9 @@ def save_checkpoint(
                 _save_metadata(nfs_dir, step, is_temporary, metadata)
                 if write_config is not None and write_config.nfs_staging_wait_for_s3:
                     _save_metadata(checkpoint_path, step, is_temporary, metadata)
-                logger.info(f"Saved Tier 2 (NFS) checkpoint to {nfs_dir} (archiving to {checkpoint_path}) for step {step}")
+                logger.info(
+                    f"Saved Tier 2 (NFS) checkpoint to {nfs_dir} (archiving to {checkpoint_path}) for step {step}"
+                )
             else:
                 _save_metadata(checkpoint_path, step, is_temporary, metadata)
                 logger.info(f"Saved checkpoint to {checkpoint_path} for step {step}")
@@ -1123,12 +1125,9 @@ def load_checkpoint(
     if is_in_jit():
         logger.warning("Loading checkpoint in jit. This is not recommended and probably won't work.")
 
-    cached_hit = (
-        read_config is not None
-        and (
-            local_cache_ready_on_all_ranks(read_config.local_cache_path, checkpoint_path) is not None
-            or nfs_checkpoint_ready_on_all_ranks(read_config.nfs_staging_path, checkpoint_path) is not None
-        )
+    cached_hit = read_config is not None and (
+        local_cache_ready_on_all_ranks(read_config.local_cache_path, checkpoint_path) is not None
+        or nfs_checkpoint_ready_on_all_ranks(read_config.nfs_staging_path, checkpoint_path) is not None
     )
     if not cached_hit and not StoragePath(checkpoint_path).exists():
         raise FileNotFoundError(f"Could not find checkpoint at {checkpoint_path}")

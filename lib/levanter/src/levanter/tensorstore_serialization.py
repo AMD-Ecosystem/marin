@@ -46,7 +46,13 @@ from rigging.filesystem.cross_region import record_transfer
 from rigging.filesystem.storage_path import StoragePath, prefix_join
 
 from levanter._debug_logging import flush_debug_output
-from levanter.checkpoint_manifest import CheckpointArray, CheckpointManifest, build_manifest, read_manifest, write_manifest
+from levanter.checkpoint_manifest import (
+    CheckpointArray,
+    CheckpointManifest,
+    build_manifest,
+    read_manifest,
+    write_manifest,
+)
 from levanter.checkpoint_s3 import (
     RemoteCheckpointArchiver,
     assign_s3_buckets,
@@ -2289,8 +2295,7 @@ def _serialize_arrays(
         # Batch OCDBT manifest commits into waves on lockfile NFS AND on S3 so a checkpoint does
         # not perform one sequential manifest CAS round-trip per chunk.
         use_waves = (not is_direct) and (
-            (file_io_locking == "lockfile" and share_bytes > config.max_staged_host_bytes)
-            or (is_s3 and len(jobs) > 1)
+            (file_io_locking == "lockfile" and share_bytes > config.max_staged_host_bytes) or (is_s3 and len(jobs) > 1)
         )
         # Concurrent transactions that both create an array's metadata fail with ALREADY_EXISTS,
         # and per-chunk commits replace the manifest while another process may be opening it.
@@ -2568,9 +2573,7 @@ async def _stage_leaf(plan: _LeafReadPlan) -> tuple[jax.Array, int]:
                 local_start = rid * wp.block
                 local_limit = local_start + wp.block
                 global_start = (index[axis].start or 0) + local_start
-                read_index = (
-                    index[:axis] + (slice(global_start, global_start + wp.block),) + index[axis + 1 :]
-                )
+                read_index = index[:axis] + (slice(global_start, global_start + wp.block),) + index[axis + 1 :]
                 dest_slice = (
                     (slice(None),) * axis
                     + (slice(local_start, local_limit),)
@@ -2919,7 +2922,9 @@ def tree_deserialize_leaves_tensorstore(
     # 3-tier smart restore: Tier 1 (Local NVMe) -> Tier 2 (Shared NFS) -> Tier 3 (Primary / S3)
     local_dir = local_cache_ready_on_all_ranks(read_config.local_cache_path, checkpoint_root)
     nfs_dir = (
-        None if local_dir is not None else nfs_checkpoint_ready_on_all_ranks(read_config.nfs_staging_path, checkpoint_root)
+        None
+        if local_dir is not None
+        else nfs_checkpoint_ready_on_all_ranks(read_config.nfs_staging_path, checkpoint_root)
     )
 
     if local_dir is not None:

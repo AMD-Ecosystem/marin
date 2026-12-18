@@ -1,4 +1,6 @@
-#!/usr/bin/env python3
+# Copyright The Levanter Authors
+# SPDX-License-Identifier: Apache-2.0
+
 """End-to-end GPU benchmark comparing Baseline vs Path 1 vs Path 2 vs Path 3 for Vultr S3.
 
 Runs on 1 node (8xMI355X) or N nodes (16-24xMI355X) under Slurm/srun with Snowball-67B-shaped
@@ -26,7 +28,6 @@ import resource
 import shutil
 import socket
 import time
-import urllib.parse
 
 import jax
 import jax.numpy as jnp
@@ -40,8 +41,7 @@ from levanter.checkpoint_s3 import (
     RemoteCheckpointArchiver,
     delete_s3_checkpoint_with_stripes,
     ensure_s3_fsspec_configured,
-    local_cache_dir_for,
-    nfs_staging_dir_for,
+    make_s3_client,
 )
 from levanter.tensorstore_serialization import (
     DIRECT_KVSTORE_DRIVER,
@@ -139,8 +139,6 @@ def _barrier(name: str) -> None:
 def _ensure_buckets_exist(buckets: tuple[str, ...]) -> None:
     if jax.process_index() != 0 or not buckets:
         return
-    from levanter.checkpoint_s3 import make_s3_client
-
     client = make_s3_client()
     for b in buckets:
         try:
@@ -168,7 +166,8 @@ def _run_mode(
 ) -> dict:
     rank = jax.process_index()
     nprocs = jax.process_count()
-    run_id = f"{mode}-n{nprocs}-{int(time.time())}"
+    ts_val = int(multihost_utils.broadcast_one_to_all(np.array(int(time.time()), dtype=np.int64)))
+    run_id = f"{mode}-n{nprocs}-{ts_val}"
     ckpt_s3 = f"s3://{bucket}/{prefix}/{run_id}/step-10"
     nvme_cache = os.path.join(nvme_root, run_id)
     nfs_stage = os.path.join(nfs_root, run_id)

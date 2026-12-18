@@ -1,14 +1,13 @@
 # Copyright The Levanter Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import shutil
 
-import haliax as hax
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from levanter.checkpoint import load_checkpoint, save_checkpoint
@@ -106,10 +105,7 @@ def test_prune_local_cache_retains_newest_completed_entries(tmp_path):
         # Stagger timestamps deterministically.
         meta_path = os.path.join(d, ".local_shard_meta.json")
         with open(meta_path) as f:
-            txt = f.read()
-        import json
-
-        data = json.loads(txt)
+            data = json.loads(f.read())
         data["timestamp"] = float(step * 100)
         with open(meta_path, "w") as f:
             json.dump(data, f)
