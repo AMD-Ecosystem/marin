@@ -506,6 +506,7 @@ class Trainer:
             is_checkpointed=saveable_train_state,
             do_load=load_checkpoint,
             allow_partial=self.config.allow_partial_checkpoint,
+            read_config=self.config.checkpointer.read,
         )(model_init, training_key)
 
         return state

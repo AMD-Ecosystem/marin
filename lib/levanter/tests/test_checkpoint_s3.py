@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from levanter.checkpoint import load_checkpoint, save_checkpoint
+from levanter.checkpoint import load_checkpoint, load_checkpoint_or_initialize, save_checkpoint
 from levanter.checkpoint_manifest import read_manifest
 from levanter.checkpoint_s3 import (
     RemoteCheckpointArchiver,
@@ -22,6 +22,7 @@ from levanter.checkpoint_s3 import (
     prune_local_cache,
     write_local_shard_metadata,
 )
+from levanter.testing.helpers import use_test_mesh
 from levanter.tensorstore_serialization import (
     DIRECT_KVSTORE_DRIVER,
     TensorStoreReadConfig,
@@ -241,3 +242,25 @@ def test_copy_files_to_nfs_and_collect_checkpoint_files(tmp_path):
     assert nbytes == len(b"abcd1234") + 4
     assert (dst / "arr" / "c" / "0" / "0").read_bytes() == b"abcd1234"
     assert not (dst / "metadata.json").exists()
+
+
+def test_resume_restores_from_nfs_tier_when_store_payload_is_unavailable(tmp_path):
+    """Resume through discovery must honor the read tiers; it used to always read the checkpoint store."""
+    run_dir = tmp_path / "run"
+    ckpt = run_dir / "step-5"
+    nfs_root = str(tmp_path / "nfs")
+    expected = jnp.arange(32, dtype=jnp.float32)
+    save_checkpoint({"weights": expected}, step=5, checkpoint_path=str(ckpt))
+    shutil.copytree(ckpt, nfs_staging_dir_for(nfs_root, str(ckpt)))
+    for entry in ckpt.iterdir():
+        if entry.name != "metadata.json":
+            shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+
+    with use_test_mesh():
+        restored = load_checkpoint_or_initialize(
+            lambda: {"weights": jnp.zeros(32, dtype=jnp.float32)},
+            [str(run_dir)],
+            read_config=TensorStoreReadConfig(nfs_staging_path=nfs_root),
+        )()
+
+    np.testing.assert_array_equal(restored["weights"], expected)

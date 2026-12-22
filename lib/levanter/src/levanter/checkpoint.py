@@ -1163,6 +1163,7 @@ def load_checkpoint_or_initialize(
     donate_kwargs: Optional[FilterSpec] = None,
     do_load: Optional[bool] = None,
     allow_partial: bool = False,
+    read_config: TensorStoreReadConfig | None = None,
 ) -> Callable[Sig, M]:
     """
     Load from checkpoint search paths, or initialize from scratch when no checkpoint is available.
@@ -1195,6 +1196,7 @@ def load_checkpoint_or_initialize(
         donate_kwargs: a FilterSpec that specifies which kwargs to donate to init_fn if we need to initialize
         do_load: if True, always load the checkpoint. If False, always initialize. If None, load if the checkpoint exists, otherwise initialize
         allow_partial: if True, allow partial loading of the checkpoint. If False, all parameters must be present in the checkpoint.
+        read_config: read concurrency and the local NVMe and NFS tiers to try before the checkpoint store
 
     Returns:
         A function that takes the same arguments as init_fn, but loads the checkpoint if it exists and returns the
@@ -1249,6 +1251,7 @@ def load_checkpoint_or_initialize(
                     axis_mapping=axis_mapping,
                     mesh=mesh,
                     allow_partial=allow_partial,
+                    read_config=read_config,
                 )
             except FileNotFoundError:
                 if do_load is True:
