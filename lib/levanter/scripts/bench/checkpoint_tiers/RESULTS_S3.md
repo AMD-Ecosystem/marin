@@ -1,25 +1,125 @@
-# Vultr S3 Multi-Tier Checkpointing Benchmarks (Snowball 67B MoE on 8xMI355X)
+# S3 checkpointing on MI355X: results and recipes
 
-Benchmarks on the MI355X Slurm cluster (`8x AMD Instinct MI355X`, 256 CPUs, 3 TB RAM, `/scratch` 56 TB local NVMe LVM per node, `/shared` 32 TB NFSv4.1 cluster-wide) targeting Vultr S3 Chicago Performance tier (`https://chi3.vultrobjects.com`, subscription cap ~4,000 ops/s and ~1 GB/s).
+For a 70.3 GiB state on 3 nodes (24 GPUs) that does not fit the host memory budget, staging through local NVMe cut the
+training stall of a save from 126 s to 7.4 s against Marin's S3 defaults. The S3 commit took 84 s against 141 s, and a
+cold S3 restore 73 s against 101 s. A same-node restart from NVMe took 8.3 s.
 
-## Root-Cause Findings on Unmodified Marin S3
+The store is Vultr Object Storage, Chicago Performance tier, which Vultr caps at about 1 GB/s (954 MiB/s) per
+subscription. Each node has 8 MI355X GPUs, 3 TB of RAM and local NVMe at `/scratch`. `/shared` is NFS.
 
-1. **Infinite hang on Vultr S3 (Ceph RGW)**: Ceph RGW rejects conditional `PUT If-Match` on `manifest.ocdbt` with `HTTP/2 412 Precondition Failed`, causing TensorStore OCDBT (`manifest_kind="single"`) to retry forever until hitting `HTTP/2 429`. Defaulting S3 OCDBT to `manifest_kind="numbered"` (`PUT If-None-Match: *`) fixes the hang while preserving atomic multi-node safety.
-2. **3x write slowdown from per-chunk manifest commits + 512 MiB chunks**: With `manifest_kind="numbered"` alone, unmodified Marin writes at **91.7 MiB/s (1-node)** / **179.2 MiB/s (2-node)** because `use_waves` was gated on `file_io_locking == "lockfile"` (never S3), causing sequential manifest commits per chunk, and 512 MiB chunks hit Vultr's large-object throttle (~195 MiB/s vs ~295 MiB/s at 16 MiB).
-3. **Read collapse at `request_concurrency=128`**: Vultr S3 peaks at `conc=4..16` per bucket (~295 MiB/s) and drops 39% at `conc=64..128` (~176 MiB/s) due to HTTP/2 connection congestion.
-4. **Ceph RGW + botocore >= 1.36 `aws-chunked` bug**: Default `request_checksum_calculation="when_supported"` causes Ceph RGW to store `Content-Encoding: aws-chunked`, failing TensorStore libcurl GETs with `CURL error 61`. Setting `request_checksum_calculation="when_required"` fixes it cleanly.
-5. **Per-bucket vs subscription bandwidth**: A single Vultr bucket caps at ~295–300 MiB/s (~310 MB/s) regardless of node count (1–4 nodes). Striping `direct` zarr3 arrays across 4 buckets (LPT byte-balanced in `manifest.json`) with virtual-hosted per-bucket clients unlocks up to **911.9 MiB/s (956.2 MB/s — 95.6% of Vultr's 1 GB/s subscription cap)**.
+## Verified 3-node results
 
-## Raw Vultr S3 Sweet Spots (`bench_s3_raw.py`)
+Run on 2026-12-22 with `bench_s3_tiers.py`, one save per row, `host_budget=8 GiB` per node against a 23.4 GiB share.
+Every restore matched the saved state bit for bit on every shard and every rank. Raw records are in
+`results/s3_tiers_n3_70g_verified.jsonl`.
 
-- **Object / chunk size**: **16 MiB** sustained peak (`326.2 MiB/s PUT`, `296.7 MiB/s GET`); 64 KiB hits the 4,000 ops/s cap (`4,192 ops/s`); >= 64 MiB degrades ~35–40% to `186–198 MiB/s`.
-- **Concurrency per bucket**: **4–16** (`287–289 MiB/s`); 64–128 collapses to `176 MiB/s`.
-- **Multipart (512 MiB objects)**: `part=8 MiB, thr=16` PUT `298.9 MiB/s`; `part=16 MiB, thr=16` GET `314.6 MiB/s`.
-- **Multi-bucket scaling**: 1 bucket `286/290 MiB/s` -> 2 buckets `417/398 MiB/s` -> 4 buckets `565/704 MiB/s` (1 node); 3 nodes x 1 bucket/node `675/682 MiB/s`.
+| Mode | Buckets | Upload workers per node | Stall | NFS commit | S3 commit | NVMe restore | NFS restore | S3 restore |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (Marin defaults, numbered manifest) | 1 | | 126.0 s | | 141.4 s | | | 100.5 s |
+| Path 1: memory to S3 | 4 | | 62.0 s | | 76.6 s | | | 73.2 s |
+| Path 2: NVMe to S3 | 4 | 32 | 7.4 s | | 84.5 s | 8.3 s | | 73.2 s |
+| Path 3: NVMe to NFS and S3 | 4 | 16 | 7.4 s | 34.1 s | 84.5 s | 8.5 s | 17.8 s | not run |
+| Path 3 | 4 | 64 | 7.4 s | 33.6 s | 84.0 s | 8.3 s | 17.8 s | not run |
+| Path 3, first save in the process | 4 | 32 | 14.4 s | 40.5 s | 90.2 s | 12.0 s | 17.8 s | 73.1 s |
 
-## End-to-End GPU Benchmarks (`bench_s3_tiers.py`)
+- The stall is the slowest rank's. The first save in a process also allocates its pinned host buffers.
+- NVMe and NFS files were evicted from the client page cache before each restore. The NFS server may still cache them.
+- The baseline sets `manifest_kind="numbered"`. Unmodified Marin hangs on this store.
+- The benchmark step's median time did not change during a drain (14.7 ms). Its mean rose 0.8% to 2.0% after the first
+  save. That window covers only 2.2 s of an 84 s drain, so the overhead of a full drain is not measured.
 
-All runs verify **100% bitwise exact** uint8 checksums across every restored tier (`read_tier{1,2,3}_ok = true`).
+## Recommendations
+
+| Setting | Value | Evidence |
+|---|---|---|
+| Path | 3 if a node can be lost; 2 if S3 durability after about 15 min is enough | Same stall and S3 commit; Path 3 is on NFS in 34 s |
+| Async mode | `nfs_staging_wait_for_s3: false` | The save commits at NFS (34 s) and S3 follows (84 s) |
+| Processes | 1 per node | 1, 2, 4 and 8 processes reached 295, 199, 295 and 282 MiB/s PUT on one node |
+| `s3_upload_concurrency` | 16 per node | 16, 32 and 64 committed in 84 to 90 s. The code clamps workers to 4 to 16 per bucket |
+| `max_chunk_bytes` | 16 MiB | One node, one bucket: 8 to 32 MiB chunks wrote at 238 to 287 MiB/s, 64 MiB and above at 194 to 209 |
+| Multipart | leave at 16 MiB | 16 MiB chunks never exceed the threshold, so uploads are single PUTs |
+| `max_staged_host_bytes` | above the per-node share if RAM allows | A share that fits skips the NVMe write. Allow about twice this in RAM |
+| `nfs_copy_concurrency`, `data_copy_concurrency` | 32 | Used in every run; not swept |
+| `read.s3_request_concurrency` | 32 with 4 buckets | Used in every run; not swept end to end |
+| `s3_data_buckets` | 4 | Not isolated, see below |
+| `save_interval` | at least twice the S3 commit time | See the retention limit below |
+
+Four buckets were faster in earlier one- and two-node runs. In this run the baseline wrote 509 MiB/s and read
+716 MiB/s through one bucket, so the 300 MiB/s per-bucket ceiling reported earlier does not hold in general. A
+one-bucket Path 3 run at this scale is needed to show whether striping still helps.
+
+### Recipe: Path 3 for Snowball 67B
+
+```yaml
+checkpointer:
+  base_path: s3://BUCKET/snowball
+  save_interval: 30m
+  keep_last_temporary_checkpoints: 2
+  write:
+    kvstore_driver: direct
+    max_chunk_bytes: 16777216
+    max_staged_host_bytes: 68719476736  # 64 GiB; the share on 16 nodes is about 47 GiB
+    data_copy_concurrency: 32
+    local_cache_path: /scratch/ckpt-cache
+    local_cache_keep: 2
+    nfs_staging_path: /shared/ckpt-staging
+    nfs_copy_concurrency: 32
+    nfs_staging_wait_for_s3: false
+    s3_upload_concurrency: 16
+    s3_data_buckets: [BUCKET-0, BUCKET-1, BUCKET-2, BUCKET-3]
+  read:
+    max_in_flight_bytes: 68719476736
+    request_concurrency: 64
+    s3_request_concurrency: 32
+    local_cache_path: /scratch/ckpt-cache
+    nfs_staging_path: /shared/ckpt-staging
+```
+
+- Path 2: remove `nfs_staging_path` from both blocks.
+- Path 1: also remove both `local_cache_path` entries, and set `write.s3_request_concurrency: 32`. Use it only when the
+  share fits in `max_staged_host_bytes`; otherwise the save blocks on S3 (62 s above).
+- Set `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and create the buckets first.
+
+### Expected times for Snowball 67B
+
+These scale the 3-node rates above to 749 GiB (67B float32 parameters plus Adam). No run has used a state this large.
+
+| | Baseline | Path 3 |
+|---|---:|---:|
+| NFS commit | | 6 min |
+| S3 commit | 25 min | 15 min |
+| Restore from NVMe | | 1.5 min |
+| Restore from NFS | | 3 min |
+| Restore from S3 | 18 min | 13 min |
+
+The run length (2.5T or 10T tokens) changes how many checkpoints are saved, not these times. S3 commits stay near
+15 min on more nodes because the subscription cap is the limit.
+
+## Known limits of Path 3
+
+- Resume finds a checkpoint only after its `metadata.json` reaches S3. If a job dies between the NFS and S3 commits, the
+  automatic restart uses the previous checkpoint even though the newer one is complete on NFS.
+- Nothing deletes checkpoints from `nfs_staging_path`. At 749 GiB each, about 20 saves fill the 15 TB free on
+  `/shared`. Delete old directories there until retention is implemented.
+- S3 uploads read from the NVMe cache, and a save prunes that cache to `local_cache_keep`. If S3 falls more than one
+  save behind, a cached checkpoint can be deleted before its upload finishes. Keep `save_interval` well above the S3
+  commit time.
+
+## Vultr S3 behavior
+
+- Vultr rejects the conditional `PUT If-Match` that OCDBT's single manifest uses (`HTTP 412`), and TensorStore retries
+  forever. S3 paths default to `manifest_kind="numbered"`.
+- botocore 1.36 and later send `aws-chunked` checksums that Vultr returns as a `Content-Encoding`, which TensorStore
+  cannot read (`CURL error 61`). The client sets `request_checksum_calculation="when_required"`.
+- With one node and one bucket, TensorStore peaked at 4 to 8 concurrent 16 MiB requests (287 MiB/s PUT) and fell to
+  176 MiB/s at 64. The botocore uploader peaked at 8 (279 MiB/s) and reached 241 MiB/s at 64. Each point is one
+  transfer of about 1 GiB. One repeated point gave 238 and 287 MiB/s, so small differences are noise.
+
+## Earlier runs (2026-12-18)
+
+These runs used a weaker check (a per-shard byte sum, reported by rank 0), rank 0's stall, and NVMe and NFS reads that
+could come from page cache. Their step overheads were noise and should be ignored. S3 throughput also differs between
+days, so compare rows only within a table.
 
 ### 1-Node (8xMI355X) — 23.44 GiB Snowball-67B MoE Layer + Adam State (`host_budget=32 GiB`)
 
@@ -53,19 +153,6 @@ All runs verify **100% bitwise exact** uint8 checksums across every restored tie
 
 | Mode | Buckets | Stall (s) | Tier 2 NFS Commit | Tier 3 S3 Commit | Step Overhead | Tier 1 NVMe+RCCL Read | Tier 2 NFS Read | Tier 3 Cold S3 Read |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Path 1C**: `path1_direct_striped` | 4 | 99.59 | — | 135.75 s (`530.4 MiB/s`) | +19.1% | — | — | 133.39 s (`539.8 MiB/s`) |
-| **Path 2B**: `path2_nvme_s3_striped` | 4 | **12.98** | — | **82.03 s (`877.8 MiB/s`)** | +15.6% | **8.52 s (`8.25 GiB/s`)** | — | 130.49 s (`551.8 MiB/s`) |
-| **Path 3B**: `path3_nvme_nfs_s3_striped` | 4 | **7.44** | **35.80 s (`1.96 GiB/s`)** | **78.96 s (`911.9 MiB/s`)** | **+3.0%** | **5.61 s (`12.53 GiB/s`)** | **18.55 s (`3.79 GiB/s`)** | **129.24 s (`557.1 MiB/s`)** |
-
-## Snowball 67B MoE Production Projections (750 GiB Full State: f32 params + Adam m/v)
-
-Projected from measured sustained throughputs for 2.5T and 10T token training runs on 8xMI355X nodes:
-
-- **Baseline Marin S3** (`92–179 MiB/s`): **71–139 min** per checkpoint write (with 35–115 min training stall!), **52–63 min** cold restore. Unusable for 15–30 min checkpoint intervals.
-- **Path 1 (Memory -> S3, 4-bucket striped, 16+ nodes -> <=47 GiB/node fits in 3 TB RAM)**: **~1–2 s stall**, **~14–17 min** S3 commit (`718–912 MiB/s`), **~22–28 min** cold S3 restore (`450–557 MiB/s`).
-- **Path 2 (Memory -> Local NVMe -> S3, 4-bucket striped)**: **~1–15 s stall** (even on 1–4 nodes where share overflows host budget), **~14 min** S3 commit (`878 MiB/s`), **~1.0–1.5 min warm same-node restart** (`8.3–12.5 GiB/s` via sharded NVMe + RCCL!), **~23 min** cold S3 restore.
-- **Path 3 (Memory -> Local NVMe -> `/shared` NFS -> Decoupled S3, 4-bucket striped) — RECOMMENDED FOR 2.5T & 10T RUNS**:
-  - **Training stall**: **~1–8 s** (nearly zero GPU downtime!).
-  - **Cluster-wide durable Tier 2 (`/shared` NFS) commit**: **~6.4 min** (`2.0 GiB/s`) — safely supports **15–30 min rolling checkpoint intervals** without ever backpressuring training on S3!
-  - **Cloud-durable Tier 3 (Vultr S3) archival**: **~14.0 min** (`912 MiB/s` = **95.6% of Vultr's 1 GB/s subscription cap**) completely overlapped in the background!
-  - **Restart latency**: **~60 s** from Local NVMe (`12.5 GiB/s`), **~3.3 min** from `/shared` NFS (`3.8 GiB/s` on node replacement), **~23 min** cold disaster recovery from Vultr S3 (`557 MiB/s`)!
+| **Path 1C**: `path1_direct_striped` | 4 | 99.59 | — | 135.75 s (`530.4 MiB/s`) | n/a | — | — | 133.39 s (`539.8 MiB/s`) |
+| **Path 2B**: `path2_nvme_s3_striped` | 4 | **12.98** | — | **82.03 s (`877.8 MiB/s`)** | n/a | **8.52 s (`8.25 GiB/s`)** | — | 130.49 s (`551.8 MiB/s`) |
+| **Path 3B**: `path3_nvme_nfs_s3_striped` | 4 | **7.44** | **35.80 s (`1.96 GiB/s`)** | **78.96 s (`911.9 MiB/s`)** | n/a | **5.61 s (`12.53 GiB/s`)** | **18.55 s (`3.79 GiB/s`)** | **129.24 s (`557.1 MiB/s`)** |
