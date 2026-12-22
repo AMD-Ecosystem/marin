@@ -10,7 +10,7 @@ steps to measure:
   - Tier 1 (Local NVMe) / Tier 2 (Shared NFS) / Tier 3 (Vultr S3) commit times & MiB/s
   - Step-time overlap overhead while background drain runs (ms/step)
   - Warm Tier 1 (Local NVMe), Warm Tier 2 (Shared NFS), and Cold Tier 3 (Vultr S3) restore speeds
-  - Bitwise exact uint32 checksum verification on every restore tier
+  - Bitwise comparison of every device shard on every rank after each restore
   - Peak Host RSS (GiB)
 
 Usage:
@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
 import json
 import os
@@ -50,6 +51,10 @@ from levanter.tensorstore_serialization import (
     TensorStoreReadConfig,
     TensorStoreWriteConfig,
 )
+
+
+MATMULS_PER_STEP = 500
+"""Makes a step long enough (~100 ms) for its latency to be measurable against the drain."""
 
 
 def _peak_rss_gib() -> float:
@@ -104,26 +109,59 @@ def _build_snowball_moe_state(mesh: Mesh, num_layers: int, include_optimizer: bo
     return state, total_bytes, has_rep
 
 
-def _tree_checksum(tree: dict) -> int:
-    """Bitwise-exact uint32 XOR+sum checksum over all arrays (verified across every rank)."""
-    acc = 0
-    for k in sorted(tree):
-        arr = tree[k]
-        for shard in arr.addressable_shards:
-            raw = np.asarray(shard.data).reshape(-1).view(np.uint8)
-            acc = (acc * 1315423911 + int(raw.sum(dtype=np.uint64))) & 0xFFFFFFFFFFFFFFFF
-    return acc
+@jax.jit
+def _same_bits(x, y):
+    bits = {2: jnp.uint16, 4: jnp.uint32}[x.dtype.itemsize]
+    return jnp.array_equal(jax.lax.bitcast_convert_type(x, bits), jax.lax.bitcast_convert_type(y, bits))
+
+
+def _bitwise_equal_on_all_ranks(actual: dict, expected: dict) -> bool:
+    """Compare every bit of every device shard, on every rank."""
+    assert actual.keys() == expected.keys()
+    results = []
+    for name, want in expected.items():
+        got_by_device = {shard.device: shard for shard in actual[name].addressable_shards}
+        for shard in want.addressable_shards:
+            got = got_by_device[shard.device]
+            assert got.index == shard.index and got.data.dtype == shard.data.dtype
+            results.append(_same_bits(got.data, shard.data))
+    local_ok = all(bool(r) for r in results)
+    return bool(np.all(multihost_utils.process_allgather(np.array(local_ok))))
+
+
+def _assert_comparison_detects_corruption(state: dict) -> None:
+    name = next(iter(state))
+    corrupted = {name: jnp.roll(state[name], 1, axis=-1)}  # Same bytes, different order.
+    if _bitwise_equal_on_all_ranks(corrupted, {name: state[name]}):
+        raise AssertionError("bitwise comparison failed to detect reordered data")
+
+
+def _max_over_ranks(value: float) -> float:
+    return float(np.max(multihost_utils.process_allgather(np.array(value, dtype=np.float32))))
+
+
+def _evict_from_page_cache(root: str) -> None:
+    """Flush and evict files so the next read reaches storage (an NFS server may still cache them)."""
+    for directory, _, files in os.walk(root):
+        for name in files:
+            fd = os.open(os.path.join(directory, name), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
 
 
 def _make_training_step(mesh: Mesh):
     sharding = NamedSharding(mesh, PartitionSpec("data", None))
     a = jax.device_put(jnp.ones((2048 * mesh.shape["data"], 2048), dtype=jnp.bfloat16), sharding)
-    b = jax.device_put(jnp.ones((2048, 2048), dtype=jnp.bfloat16), NamedSharding(mesh, PartitionSpec(None, None)))
+    b = jax.device_put(
+        jnp.full((2048, 2048), 1 / 2048, dtype=jnp.bfloat16), NamedSharding(mesh, PartitionSpec(None, None))
+    )
 
     @jax.jit
     def step(x, w):
-        y = x @ w
-        return y * jnp.asarray(0.9999, dtype=jnp.bfloat16)
+        return jax.lax.fori_loop(0, MATMULS_PER_STEP, lambda _, y: y @ w, x)
 
     # Warm up JIT
     out = step(a, b)
@@ -163,6 +201,7 @@ def _run_mode(
     host_budget_gib: float,
     num_overlap_steps: int,
     cleanup: bool,
+    upload_concurrency: int | None,
 ) -> dict:
     rank = jax.process_index()
     nprocs = jax.process_count()
@@ -348,6 +387,9 @@ def _run_mode(
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
+    if upload_concurrency is not None:
+        write_cfg = dataclasses.replace(write_cfg, s3_upload_concurrency=upload_concurrency)
+
     _ensure_buckets_exist(used_stripes)
     _barrier(f"{mode}-start")
 
@@ -361,7 +403,6 @@ def _run_mode(
         base_times.append((time.perf_counter() - ts0) * 1000.0)
     step_baseline_ms = float(np.median(base_times))
 
-    expected_cksum = _tree_checksum(state)
     manager = GlobalAsyncCheckpointManager(timeout_secs=1800)
     archiver = RemoteCheckpointArchiver() if write_cfg.nfs_staging_path is not None else None
 
@@ -377,6 +418,7 @@ def _run_mode(
         s3_archiver=archiver,
     )
     stall_s = time.perf_counter() - t_save0
+    overlap_started = time.perf_counter()
 
     # Run training steps concurrently with the background drain!
     overlap_times = []
@@ -385,6 +427,7 @@ def _run_mode(
         cur = step_fn(cur, step_b)
         cur.block_until_ready()
         overlap_times.append((time.perf_counter() - ts0) * 1000.0)
+    overlap_window_s = time.perf_counter() - overlap_started
     step_overlap_ms = float(np.median(overlap_times))
 
     manager.wait_until_finished()
@@ -398,6 +441,9 @@ def _run_mode(
     else:
         tier2_nfs_s = None
         tier3_s3_s = tier2_or_s3_s
+
+    stall_s = _max_over_ranks(stall_s)
+    step_overhead_pct = _max_over_ranks((np.mean(overlap_times) / np.mean(base_times) - 1) * 100)
 
     total_mib = total_bytes / (1024**2)
     res: dict = {
@@ -413,7 +459,9 @@ def _run_mode(
         "tier3_s3_mib_s": round(total_mib / tier3_s3_s, 1),
         "step_baseline_ms": round(step_baseline_ms, 2),
         "step_overlap_ms": round(step_overlap_ms, 2),
-        "step_overhead_pct": round(((step_overlap_ms - step_baseline_ms) / max(step_baseline_ms, 1e-6)) * 100.0, 2),
+        "step_overhead_pct": round(step_overhead_pct, 2),
+        "overlap_window_s": round(overlap_window_s, 2),
+        "s3_upload_concurrency": write_cfg.s3_upload_concurrency if write_cfg.local_cache_path else None,
         "peak_rss_gib": round(_peak_rss_gib(), 2),
     }
 
@@ -421,13 +469,14 @@ def _run_mode(
 
     # 3. Warm Tier 1 (Local NVMe) Restore
     if read_cfg_warm_nvme is not None:
+        _evict_from_page_cache(nvme_cache)
         _barrier(f"{mode}-read-t1")
         t0 = time.perf_counter()
         loaded = load_checkpoint(exemplar, ckpt_s3, read_config=read_cfg_warm_nvme)
         jax.block_until_ready(loaded)
         _barrier(f"{mode}-read-t1-done")
         dt = time.perf_counter() - t0
-        ok = _tree_checksum(loaded) == expected_cksum
+        ok = _bitwise_equal_on_all_ranks(loaded, state)
         res["read_tier1_nvme_s"] = round(dt, 3)
         res["read_tier1_nvme_mib_s"] = round(total_mib / dt, 1)
         res["read_tier1_ok"] = ok
@@ -436,32 +485,34 @@ def _run_mode(
 
     # 4. Warm Tier 2 (Shared NFS) Restore
     if read_cfg_warm_nfs is not None:
+        _evict_from_page_cache(nfs_stage)
         _barrier(f"{mode}-read-t2")
         t0 = time.perf_counter()
         loaded = load_checkpoint(exemplar, ckpt_s3, read_config=read_cfg_warm_nfs)
         jax.block_until_ready(loaded)
         _barrier(f"{mode}-read-t2-done")
         dt = time.perf_counter() - t0
-        ok = _tree_checksum(loaded) == expected_cksum
+        ok = _bitwise_equal_on_all_ranks(loaded, state)
         res["read_tier2_nfs_s"] = round(dt, 3)
         res["read_tier2_nfs_mib_s"] = round(total_mib / dt, 1)
         res["read_tier2_ok"] = ok
         del loaded
         gc.collect()
 
-    # 5. Cold Tier 3 (Vultr S3) Restore
-    _barrier(f"{mode}-read-t3")
-    t0 = time.perf_counter()
-    loaded = load_checkpoint(exemplar, ckpt_s3, read_config=read_cfg_cold)
-    jax.block_until_ready(loaded)
-    _barrier(f"{mode}-read-t3-done")
-    dt = time.perf_counter() - t0
-    ok = _tree_checksum(loaded) == expected_cksum
-    res["read_tier3_s3_s"] = round(dt, 3)
-    res["read_tier3_s3_mib_s"] = round(total_mib / dt, 1)
-    res["read_tier3_ok"] = ok
-    del loaded
-    gc.collect()
+    # 5. Cold Tier 3 (Vultr S3) Restore. Upload-concurrency sweeps only measure the write.
+    if upload_concurrency is None:
+        _barrier(f"{mode}-read-t3")
+        t0 = time.perf_counter()
+        loaded = load_checkpoint(exemplar, ckpt_s3, read_config=read_cfg_cold)
+        jax.block_until_ready(loaded)
+        _barrier(f"{mode}-read-t3-done")
+        dt = time.perf_counter() - t0
+        ok = _bitwise_equal_on_all_ranks(loaded, state)
+        res["read_tier3_s3_s"] = round(dt, 3)
+        res["read_tier3_s3_mib_s"] = round(total_mib / dt, 1)
+        res["read_tier3_ok"] = ok
+        del loaded
+        gc.collect()
 
     if cleanup:
         _barrier(f"{mode}-cleanup")
@@ -480,11 +531,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--modes",
+        help="Comma-separated modes; append @N to a Path 2/3 mode to sweep total S3 upload workers per node",
         default="path1_ocdbt,path1_direct,path1_direct_striped,path2_nvme_s3,path2_nvme_s3_striped,path3_nvme_nfs_s3,path3_nvme_nfs_s3_striped",
     )
     parser.add_argument("--num-layers", type=int, default=3, help="3 layers ~= 14.3 GiB Snowball-67B MoE state")
     parser.add_argument("--host-budget-gib", type=float, default=32.0)
-    parser.add_argument("--overlap-steps", type=int, default=15)
+    parser.add_argument("--overlap-steps", type=int, default=150)
     parser.add_argument("--bucket", default="pratik-experiment")
     parser.add_argument(
         "--stripe-buckets",
@@ -525,7 +577,10 @@ def main() -> None:
     stripe_buckets = tuple(b.strip() for b in args.stripe_buckets.split(",") if b.strip())
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
 
-    for mode in modes:
+    _assert_comparison_detects_corruption(state)
+
+    for mode_spec in modes:
+        mode, _, concurrency = mode_spec.partition("@")
         res = _run_mode(
             mode,
             state,
@@ -541,6 +596,7 @@ def main() -> None:
             host_budget_gib=args.host_budget_gib,
             num_overlap_steps=args.overlap_steps,
             cleanup=not args.no_cleanup,
+            upload_concurrency=int(concurrency) if concurrency else None,
         )
         if rank == 0:
             line = json.dumps(res)
