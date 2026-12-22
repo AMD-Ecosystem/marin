@@ -264,3 +264,50 @@ def test_resume_restores_from_nfs_tier_when_store_payload_is_unavailable(tmp_pat
         )()
 
     np.testing.assert_array_equal(restored["weights"], expected)
+
+
+def test_nvme_to_nfs_without_s3_saves_caches_and_restores_across_tiers(tmp_path):
+    """NVMe -> NFS multi-tier save/restore works with a filesystem destination and no S3."""
+    run_dir = tmp_path / "nfs_run"
+    ckpt = run_dir / "step-7"
+    nvme_root = str(tmp_path / "nvme_cache")
+    expected = {
+        "weights": jnp.arange(64, dtype=jnp.bfloat16).reshape(8, 8),
+        "opt_m": jnp.linspace(-1.0, 1.0, 32, dtype=jnp.float32).reshape(4, 8),
+    }
+
+    write_cfg = TensorStoreWriteConfig(
+        max_chunk_bytes=64,
+        max_staged_host_bytes=64,  # Force overflow to NVMe _DirectZarrTier.
+        local_cache_path=nvme_root,
+        local_cache_keep=2,
+        nfs_copy_concurrency=4,
+    )
+    save_checkpoint(expected, step=7, checkpoint_path=str(ckpt), write_config=write_cfg)
+
+    assert (ckpt / "metadata.json").is_file()
+    assert (ckpt / "manifest.json").is_file()
+    local_dir = local_cache_dir_for(nvme_root, str(ckpt))
+    assert os.path.isfile(os.path.join(local_dir, ".local_shard_meta.json"))
+
+    # Tier 1: restore from local NVMe cache via trainer resume discovery.
+    read_cfg = TensorStoreReadConfig(local_cache_path=nvme_root)
+    with use_test_mesh():
+        from_nvme = load_checkpoint_or_initialize(
+            lambda: {k: jnp.zeros_like(v) for k, v in expected.items()},
+            [str(run_dir)],
+            read_config=read_cfg,
+        )()
+    for k, v in expected.items():
+        np.testing.assert_array_equal(np.asarray(from_nvme[k]).view(np.uint8), np.asarray(v).view(np.uint8))
+
+    # Tier 2: remove NVMe cache (simulating node replacement) and verify fallback to NFS.
+    shutil.rmtree(nvme_root)
+    with use_test_mesh():
+        from_nfs = load_checkpoint_or_initialize(
+            lambda: {k: jnp.zeros_like(v) for k, v in expected.items()},
+            [str(run_dir)],
+            read_config=read_cfg,
+        )()
+    for k, v in expected.items():
+        np.testing.assert_array_equal(np.asarray(from_nfs[k]).view(np.uint8), np.asarray(v).view(np.uint8))

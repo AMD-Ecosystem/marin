@@ -1121,9 +1121,13 @@ def _write_plan_config_dict(config: TensorStoreWriteConfig) -> dict[str, int]:
 
 
 def _effective_kvstore_driver(config: TensorStoreWriteConfig, checkpoint_dir: str) -> KvStoreDriver:
-    # Path 2 (NVMe -> S3) and Path 3 (NVMe -> NFS -> S3) always use lock-free direct zarr3 so
-    # chunk files promote 1:1 across NVMe, NFS, and S3 without re-encoding or manifest locks.
-    if is_s3_uri(checkpoint_dir) and (config.local_cache_path is not None or config.nfs_staging_path is not None):
+    # Staged NVMe paths (NVMe -> S3, NVMe -> NFS -> S3, and NVMe -> NFS without S3) always use
+    # lock-free direct zarr3 so chunk files promote 1:1 across tiers without re-encoding or locks.
+    is_staged_s3 = is_s3_uri(checkpoint_dir) and (
+        config.local_cache_path is not None or config.nfs_staging_path is not None
+    )
+    is_staged_nfs = ("://" not in checkpoint_dir) and config.local_cache_path is not None
+    if is_staged_s3 or is_staged_nfs:
         return DIRECT_KVSTORE_DRIVER
     return config.kvstore_driver
 
@@ -1212,11 +1216,12 @@ def tree_serialize_leaves_tensorstore(
             _create_ocdbt_spec(checkpoint_dir_str, entry.path, entry=entry, config=write_config) for entry in entries
         ]
 
-    use_staged_s3_path = is_s3_uri(checkpoint_dir_str) and (
-        write_config.local_cache_path is not None or write_config.nfs_staging_path is not None
-    )
+    use_staged_path = (
+        is_s3_uri(checkpoint_dir_str)
+        and (write_config.local_cache_path is not None or write_config.nfs_staging_path is not None)
+    ) or (("://" not in checkpoint_dir_str) and write_config.local_cache_path is not None)
 
-    if not use_staged_s3_path and jax.process_index() == 0:
+    if not use_staged_path and jax.process_index() == 0:
         write_manifest(checkpoint_dir_str, manifest)
 
     # Pre-charge the cross-region budget: tensorstore bypasses fsspec, so CrossRegionGuardedFS
@@ -1235,7 +1240,7 @@ def tree_serialize_leaves_tensorstore(
         if debug_log_flush is not None:
             debug_log_flush(logger)
 
-    if use_staged_s3_path:
+    if use_staged_path:
         staged_host_bytes = _serialize_arrays_staged_to_s3(
             paths=paths,
             arrays=arrays,
@@ -2123,7 +2128,23 @@ def _serialize_arrays_staged_to_s3(
 
             files = collect_checkpoint_files(local_dir, include_metadata_files=(jax.process_index() == 0))
 
-            if config.nfs_staging_path is None:
+            if not is_s3_uri(checkpoint_dir):
+                # NVMe -> Shared NFS (no S3): copy directly into checkpoint_dir and retain NVMe cache.
+                copied_bytes, copy_s = copy_files_to_nfs(
+                    files,
+                    checkpoint_dir,
+                    concurrency=config.nfs_copy_concurrency,
+                    evict_source_cache=not keep_local_dir,
+                )
+                logger.info(
+                    "NVMe -> NFS checkpoint promotion complete for %s: NVMe drain %.2fs, NFS copy %.2f GiB in %.2fs (%.1f MiB/s)",
+                    checkpoint_dir,
+                    t_nvme,
+                    copied_bytes / 1024**3,
+                    copy_s,
+                    (copied_bytes / 1024**2) / max(copy_s, 1e-9),
+                )
+            elif config.nfs_staging_path is None:
                 # Path 2: Local NVMe -> S3
                 uploaded_bytes, upload_s = upload_files_to_s3(
                     files,
