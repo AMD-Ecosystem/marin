@@ -25,8 +25,20 @@ Every restore matched the saved state bit for bit on every shard and every rank.
 - The stall is the slowest rank's. The first save in a process also allocates its pinned host buffers.
 - NVMe and NFS files were evicted from the client page cache before each restore. The NFS server may still cache them.
 - The baseline sets `manifest_kind="numbered"`. Unmodified Marin hangs on this store.
-- The benchmark step's median time did not change during a drain (14.7 ms). Its mean rose 0.8% to 2.0% after the first
-  save. That window covers only 2.2 s of an 84 s drain, so the overhead of a full drain is not measured.
+
+### One bucket against four
+
+A second 3-node run on the same day repeated Path 3 with a 36 s step-timing window. Raw records are in
+`results/s3_tiers_n3_70g_long_overlap.jsonl`. The four-bucket save ran first in the process, which adds pinned buffer
+allocation to its stall, NFS commit and S3 commit.
+
+| Buckets | Upload workers per node | Stall | NFS commit | S3 commit | NVMe restore | NFS restore | S3 restore | Mean step overhead |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 (first save) | 32 | 12.2 s | 47.9 s | 80.8 s | 11.4 s | 17.6 s | 73.2 s | 1.0% |
+| 1 | 16 | 7.4 s | 43.1 s | 82.8 s | 8.2 s | 17.8 s | 73.5 s | 1.1% |
+
+The overhead is the slowest rank's mean over the first 36 s after the save returns, against 14.1 ms steps with no save
+running. The step is a matmul loop on each node's own GPUs. Real training with cross-node collectives is untested.
 
 ## Recommendations
 
@@ -40,13 +52,13 @@ Every restore matched the saved state bit for bit on every shard and every rank.
 | Multipart | leave at 16 MiB | 16 MiB chunks never exceed the threshold, so uploads are single PUTs |
 | `max_staged_host_bytes` | above the per-node share if RAM allows | A share that fits skips the NVMe write. Allow about twice this in RAM |
 | `nfs_copy_concurrency`, `data_copy_concurrency` | 32 | Used in every run; not swept |
-| `read.s3_request_concurrency` | 32 with 4 buckets | Used in every run; not swept end to end |
-| `s3_data_buckets` | 4 | Not isolated, see below |
+| `read.s3_request_concurrency` | 16 | 16 with one bucket and 32 with four both restored in 73 s |
+| `s3_data_buckets` | unset (one bucket) | One and four buckets committed in 83 s and 81 s, and restored in 73 s |
 | `save_interval` | at least twice the S3 commit time | See the retention limit below |
 
-Four buckets were faster in earlier one- and two-node runs. In this run the baseline wrote 509 MiB/s and read
-716 MiB/s through one bucket, so the 300 MiB/s per-bucket ceiling reported earlier does not hold in general. A
-one-bucket Path 3 run at this scale is needed to show whether striping still helps.
+Four buckets were 2 to 3 times faster in the 2026-12-18 one- and two-node runs, when one bucket stayed near 300 MiB/s. On
+2026-12-22 one bucket reached 870 MiB/s writing and 980 MiB/s reading on 3 nodes. We do not know what changed. If a
+one-bucket save stays near 300 MiB/s, set `s3_data_buckets` to four buckets and double both S3 concurrency settings.
 
 ### Recipe: Path 3 for Snowball 67B
 
@@ -66,19 +78,18 @@ checkpointer:
     nfs_copy_concurrency: 32
     nfs_staging_wait_for_s3: false
     s3_upload_concurrency: 16
-    s3_data_buckets: [BUCKET-0, BUCKET-1, BUCKET-2, BUCKET-3]
   read:
     max_in_flight_bytes: 68719476736
     request_concurrency: 64
-    s3_request_concurrency: 32
+    s3_request_concurrency: 16
     local_cache_path: /scratch/ckpt-cache
     nfs_staging_path: /shared/ckpt-staging
 ```
 
 - Path 2: remove `nfs_staging_path` from both blocks.
-- Path 1: also remove both `local_cache_path` entries, and set `write.s3_request_concurrency: 32`. Use it only when the
+- Path 1: also remove both `local_cache_path` entries, and set `write.s3_request_concurrency: 16`. Use it only when the
   share fits in `max_staged_host_bytes`; otherwise the save blocks on S3 (62 s above).
-- Set `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and create the buckets first.
+- Set `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and create the bucket first.
 
 ### Expected times for Snowball 67B
 
